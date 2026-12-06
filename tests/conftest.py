@@ -6,6 +6,8 @@ than downloaded, so the suite runs in CI with no network and no GPU.
 
 from __future__ import annotations
 
+import os
+
 import json
 from pathlib import Path
 
@@ -93,3 +95,19 @@ def chat_tokenizer():
         "{% if add_generation_prompt %}<|assistant|>\n{% endif %}"
     )
     return tokenizer
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _run_outside_the_repo(tmp_path_factory):
+    """Run the suite from a scratch directory, not the repo root.
+
+    With a sqlite tracking store MLflow writes artifacts to ``./mlruns`` in the
+    working directory, and every logged PyFunc carries a copy of ``src/`` via
+    ``code_paths``.  Run from the repo root, those copies piled up inside the
+    checkout, and test_repo_hygiene parametrised itself over hundreds of them.
+    Tests address repo files by absolute path, so nothing depends on the cwd.
+    """
+    previous = os.getcwd()
+    os.chdir(tmp_path_factory.mktemp("cwd"))
+    yield
+    os.chdir(previous)

@@ -56,3 +56,8 @@ credentials.json
 
 # Packaging
 *.egg-info/
+
+# Test and coverage output
+.coverage
+.coverage.*
+htmlcov/
