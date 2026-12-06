@@ -53,6 +53,10 @@ class ModelConfig(BaseModel):
 
     # Classification-specific
     num_labels: int = 2
+    # Human-readable names for label ids 0..num_labels-1.  They are written to
+    # the model config as id2label, which is what lets the served classifier
+    # answer "positive" rather than "LABEL_1".
+    label_names: Optional[List[str]] = None
 
     @field_validator("quantization")
     @classmethod
@@ -69,6 +73,15 @@ class ModelConfig(BaseModel):
         if v not in allowed:
             raise ValueError(f"task_type must be one of {allowed}, got '{v}'")
         return v
+
+    @model_validator(mode="after")
+    def _check_label_names(self) -> "ModelConfig":
+        if self.label_names is not None and len(self.label_names) != self.num_labels:
+            raise ValueError(
+                f"label_names has {len(self.label_names)} entries but num_labels "
+                f"is {self.num_labels}; they must match. label_names={self.label_names}"
+            )
+        return self
 
 
 # ---------------------------------------------------------------------------

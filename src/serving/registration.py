@@ -8,6 +8,9 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from contextlib import contextmanager
+from typing import Iterator
+
 import mlflow
 from mlflow.models import infer_signature
 
@@ -28,18 +31,29 @@ def _set_uc_registry() -> None:
         print(f"Note: could not set the Unity Catalog registry URI ({exc}).")
 
 
-def _use_run_experiment(run_id: str) -> None:
-    """Log the PyFunc into the same experiment as the training run.
+@contextmanager
+def _training_run(run_id: str) -> Iterator[None]:
+    """Make *run_id* the active run while the PyFunc is logged.
 
-    ``mlflow.pyfunc.log_model`` creates a logged model, which needs an
-    experiment id.  A notebook has a default one; a job's Python entry point
-    does not, and the API rejects the call with a missing-field error.
+    A LoggedModel records the run that is active when it is logged, and the
+    registered Unity Catalog version takes its lineage from that.  Logged
+    outside the training run, the served model had no link back to the run
+    that trained it.
+
+    It also supplies the experiment ``log_model`` requires: a notebook has a
+    default one, but a job's Python entry point does not, and the API rejects
+    the call with a missing-field error.  MLflow refuses to resume a run while
+    a different experiment is active, so the run's own experiment is adopted
+    first.
     """
-    try:
-        experiment_id = mlflow.MlflowClient().get_run(run_id).info.experiment_id
-        mlflow.set_experiment(experiment_id=experiment_id)
-    except Exception as exc:  # noqa: BLE001 - keep an explicit experiment optional
-        print(f"Note: could not adopt the run's experiment ({exc}).")
+    active = mlflow.active_run()
+    if active is not None and active.info.run_id == run_id:
+        yield
+        return
+    experiment_id = mlflow.MlflowClient().get_run(run_id).info.experiment_id
+    mlflow.set_experiment(experiment_id=experiment_id)
+    with mlflow.start_run(run_id=run_id, nested=active is not None):
+        yield
 
 
 def _quantization_method(model_dir: str) -> Optional[str]:
@@ -58,7 +72,7 @@ def _pip_requirements(model_dir: str) -> List[str]:
     """The packages a serving container needs to load *model_dir*.
 
     Read off the artifact rather than fixed, because the validation step below
-    runs on the training cluster, where every dependency is already present.
+    runs on the training node, where every dependency is already present.
     A hardcoded list can therefore pass validation and still fail to load in
     serving, which is exactly what a missing entry here looks like.
     """
@@ -109,7 +123,6 @@ def register_model(
     tags = tags or {}
 
     _set_uc_registry()
-    _use_run_experiment(run_id)
 
     # Resolve the artifacts. This handles both formats the training run may
     # have written: a merged model, or a PEFT adapter plus its recorded base
@@ -159,20 +172,21 @@ def register_model(
     pip_requirements = _pip_requirements(model_dir)
     print(f"Serving requirements: {pip_requirements}")
 
-    model_info = mlflow.pyfunc.log_model(
-        name=artifact_name,
-        python_model=pyfunc_model,
-        artifacts={"model_dir": model_dir},
-        # The wrapper is logged as a pickled instance, so loading it imports
-        # the module it was defined in. Without the package alongside it,
-        # serving fails on `No module named 'src'` -- but only in the
-        # container, never during the validation below, which runs where the
-        # source tree is already importable.
-        code_paths=[str(Path(__file__).resolve().parents[1])],
-        pip_requirements=pip_requirements,
-        signature=signature,
-        input_example=input_example,
-    )
+    with _training_run(run_id):
+        model_info = mlflow.pyfunc.log_model(
+            name=artifact_name,
+            python_model=pyfunc_model,
+            artifacts={"model_dir": model_dir},
+            # The wrapper is logged as a pickled instance, so loading it imports
+            # the module it was defined in. Without the package alongside it,
+            # serving fails on `No module named 'src'` -- but only in the
+            # container, never during the validation below, which runs where the
+            # source tree is already importable.
+            code_paths=[str(Path(__file__).resolve().parents[1])],
+            pip_requirements=pip_requirements,
+            signature=signature,
+            input_example=input_example,
+        )
 
     pyfunc_model_uri = model_info.model_uri
 

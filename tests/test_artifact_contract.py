@@ -209,3 +209,28 @@ def test_merged_weights_actually_differ_from_the_base(tiny_lm, tiny_tokenizer):
     base_q = base.model.layers[0].self_attn.q_proj.weight
     merged_q = merged.model.layers[0].self_attn.q_proj.weight
     assert not torch.allclose(base_q, merged_q), "adapter was not merged in"
+
+
+def test_registered_version_links_back_to_the_training_run(tiny_lm, tiny_tokenizer, monkeypatch):
+    """The UC version's lineage comes from the run active when the PyFunc is logged.
+
+    Logged outside the training run, the registered model had no link to the
+    run that trained it.
+    """
+    from src.serving import registration
+
+    monkeypatch.setattr(registration, "_set_uc_registry", lambda: None)
+    mlflow.set_registry_uri(mlflow.get_tracking_uri())
+
+    with mlflow.start_run() as run:
+        uri = log_model_artifacts(tiny_lm, tiny_tokenizer, base_model_name="tiny")
+        mlflow.log_param(LOGGED_MODEL_PARAM, uri)
+        run_id = run.info.run_id
+
+    # Registration usually runs in a later task, in a different experiment.
+    mlflow.set_experiment("somewhere-else")
+    result = registration.register_model(run_id, "tiny_lineage", validate=False)
+
+    version = mlflow.MlflowClient().get_model_version("tiny_lineage", result["model_version"])
+    assert version.run_id == run_id
+    assert mlflow.active_run() is None, "registration left the training run open"

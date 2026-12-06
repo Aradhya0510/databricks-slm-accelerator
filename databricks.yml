@@ -17,15 +17,20 @@ variables:
   catalog:
     description: Unity Catalog catalog for the registered model.
     default: main
+  # The defaults below name *dev* resources, and only the prod target opts in
+  # to the production names. Every target must resolve to its own UC model and
+  # endpoint: when dev and prod shared them, running the dev pipeline moved
+  # prod's "champion" alias and redeployed prod's endpoint. Defaulting to dev
+  # means a target added without overrides can never land on prod.
   schema:
     description: Unity Catalog schema for the registered model.
-    default: slm
+    default: slm_dev
   model_name:
     description: Registered model name (joined as catalog.schema.model_name).
     default: phi3_sft
   endpoint_name:
     description: Model Serving endpoint name.
-    default: phi3-sft-endpoint
+    default: phi3-sft-endpoint-dev
   accelerator:
     description: >-
       AI Runtime accelerator for the GPU stages. GPU_1xA10 and GPU_1xH100 train
@@ -142,6 +147,7 @@ targets:
     variables:
       monitoring_pause_status: UNPAUSED
       schema: slm_staging
+      endpoint_name: phi3-sft-endpoint-staging
 
   prod:
     mode: production
@@ -149,3 +155,5 @@ targets:
       name_prefix: "[prod] "
     variables:
       monitoring_pause_status: UNPAUSED
+      schema: slm
+      endpoint_name: phi3-sft-endpoint

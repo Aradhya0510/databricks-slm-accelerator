@@ -23,7 +23,7 @@ class VolumeCheckpointCallback(TrainerCallback):
     """Copy Trainer checkpoints to a persistent /Volumes/ directory.
 
     Training writes to fast local disk; this mirrors onto a UC Volume so
-    checkpoints survive the cluster.
+    checkpoints outlive the AI Runtime node.
 
     Two things a naive mirror gets wrong:
 

@@ -159,8 +159,9 @@ def load_model_for_causal_lm(
         "pretrained_model_name_or_path": model_cfg.model_name,
         "device_map": _resolve_device_map(model_cfg, quantized=bnb_config is not None),
         # FlashAttention-2 was hardcoded on whenever CUDA was present, with no
-        # capability check and no fallback -- it is not part of DBR ML and
-        # needs Ampere or newer, so this failed outright on many clusters.
+        # capability check and no fallback -- it is a compiled extension the
+        # environment does not ship, and needs Ampere or newer, so this failed
+        # outright wherever it was missing.
         "attn_implementation": resolve_attn_implementation(
             getattr(model_cfg, "attn_implementation", "auto")
         ),
@@ -255,6 +256,12 @@ def load_model_for_sequence_classification(
             for name, buf in module.named_buffers(recurse=False):
                 if buf is not None and buf.device.type == "cpu":
                     module.register_buffer(name, buf.to(target))
+
+    if model_cfg.label_names:
+        # Carried by save_pretrained into the served artifact; without it the
+        # serving wrapper can only report "LABEL_0".
+        model.config.id2label = dict(enumerate(model_cfg.label_names))
+        model.config.label2id = {n: i for i, n in enumerate(model_cfg.label_names)}
 
     _resize_embeddings_if_needed(model, tokenizer)
     _ensure_pad_token_id(model, tokenizer)

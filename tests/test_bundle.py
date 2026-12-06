@@ -119,3 +119,40 @@ def test_every_parameter_a_task_is_given_is_a_widget_it_reads(job_key, job, task
     assert "config_path" in widgets, f"{task['task_key']} ignores config_path"
     for name in task["notebook_task"].get("base_parameters", {}):
         assert name in widgets, f"{job_key}.{task['task_key']} is passed {name} but never reads it"
+
+
+# ---------------------------------------------------------------------------
+# Target isolation
+# ---------------------------------------------------------------------------
+#
+# When dev and prod resolved to the same UC model and endpoint, running the dev
+# pipeline moved prod's "champion" alias and redeployed prod's endpoint.
+
+def _resolved(target: str) -> dict:
+    """Variable values for *target*: defaults overlaid with its overrides."""
+    values = {k: v.get("default") for k, v in BUNDLE["variables"].items()}
+    values.update(BUNDLE["targets"][target].get("variables") or {})
+    return values
+
+
+TARGETS = sorted(BUNDLE["targets"])
+
+
+def test_every_target_registers_its_own_model():
+    models = {
+        t: "{catalog}.{schema}.{model_name}".format(**_resolved(t)) for t in TARGETS
+    }
+    assert len(set(models.values())) == len(TARGETS), models
+
+
+def test_every_target_deploys_its_own_endpoint():
+    endpoints = {t: _resolved(t)["endpoint_name"] for t in TARGETS}
+    assert len(set(endpoints.values())) == len(TARGETS), endpoints
+
+
+def test_unqualified_defaults_point_at_dev_not_prod():
+    """A target added without overrides must not inherit prod's resources."""
+    defaults = {k: v.get("default") for k, v in BUNDLE["variables"].items()}
+    prod = _resolved("prod")
+    for key in ("schema", "endpoint_name"):
+        assert defaults[key] != prod[key], f"default {key} is prod's"

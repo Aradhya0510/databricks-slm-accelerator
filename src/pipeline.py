@@ -144,7 +144,9 @@ def deploy(
         workload_type=config.serving.workload_type,
         scale_to_zero=config.serving.scale_to_zero,
     )
-    return wait_for_ready(endpoint_name)
+    # Pass the version so a redeploy is not reported as done while the
+    # endpoint is still serving the previous one.
+    return wait_for_ready(endpoint_name, expected_version=str(model_version))
 
 
 def monitor(

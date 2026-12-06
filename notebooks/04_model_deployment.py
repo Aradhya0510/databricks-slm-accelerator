@@ -79,7 +79,7 @@ deploy_endpoint(
 # COMMAND ----------
 
 # This can take 15-30 minutes for GPU endpoints
-wait_for_ready(ENDPOINT_NAME, timeout=3600)
+wait_for_ready(ENDPOINT_NAME, timeout=3600, expected_version=str(reg_result["model_version"]))
 
 # COMMAND ----------
 
