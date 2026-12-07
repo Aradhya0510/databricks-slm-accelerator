@@ -18,6 +18,14 @@ model:
   temperature: 0.7
   top_p: 0.9
 
+# Llama is a gated model: accept its licence on the Hub, store a read token as
+# a Databricks secret (databricks secrets put-secret hf token), and name it here.
+# Or snapshot it to a Volume once with jobs/download_model.py and point
+# model_name at the Volume path; training then needs no token at all.
+hub:
+  token_secret: hf/token
+  # push_to_hub: <your-org>/llama3-sft   # optional: publish the trained model
+
 data:
   train_data_path: /Volumes/<catalog>/<schema>/<volume>/data/sft/train.jsonl
   val_data_path: /Volumes/<catalog>/<schema>/<volume>/data/sft/val.jsonl

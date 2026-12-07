@@ -53,6 +53,11 @@ def main() -> int:
 
     config_path = str(pipeline.resolve_config_path(args.config_path))
 
+    from src.utils.hub import configure_hub_access
+
+    # Once per node, before any workers exist: they inherit HF_TOKEN.
+    configure_hub_access(pipeline.load_pipeline_config(config_path).hub)
+
     if not is_distributed_worker():
         nproc = max(args.num_gpus or gpus_per_node(), 1)
         if nproc * num_nodes() > 1:

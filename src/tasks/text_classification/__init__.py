@@ -23,9 +23,15 @@ from ...config.schema import PipelineConfig
 from ...model.loader import load_model_and_tokenizer
 from ...model.peft_utils import apply_peft
 from ...registry import TaskRegistry
+from ...utils.data_sources import has_validation_source
 from ...utils.environment import resolve_precision
 from ..base import BaseTask
-from .formatting import load_classification_dataset, tokenize_classification_dataset
+from .formatting import (
+    encode_labels,
+    load_classification_dataset,
+    resolve_label_names,
+    tokenize_classification_dataset,
+)
 
 
 @TaskRegistry.register("text_classification")
@@ -83,7 +89,7 @@ class TextClassificationTask(BaseTask):
     ) -> Tuple[Dataset, Optional[Dataset]]:
         train_ds = load_classification_dataset(config.data, split="train")
         val_ds = None
-        if config.data.val_data_path or config.data.val_table:
+        if has_validation_source(config.data):
             val_ds = load_classification_dataset(config.data, split="val")
         elif config.data.val_split_ratio > 0:
             split = train_ds.train_test_split(
@@ -91,6 +97,19 @@ class TextClassificationTask(BaseTask):
                 seed=config.training.seed,
             )
             train_ds, val_ds = split["train"], split["test"]
+
+        # One mapping for every split, decided from the training data.
+        label_names = resolve_label_names(train_ds, config.model.label_names)
+        if label_names is not None and len(label_names) != config.model.num_labels:
+            raise ValueError(
+                f"The training data has {len(label_names)} classes "
+                f"({label_names}) but model.num_labels is "
+                f"{config.model.num_labels}. Set num_labels to match."
+            )
+        self.label_names = label_names
+        train_ds = encode_labels(train_ds, label_names, config.model.num_labels, "train")
+        if val_ds:
+            val_ds = encode_labels(val_ds, label_names, config.model.num_labels, "val")
 
         train_ds = tokenize_classification_dataset(train_ds, tokenizer, config.data)
         if val_ds:
@@ -111,6 +130,13 @@ class TextClassificationTask(BaseTask):
         callbacks: list | None = None,
     ) -> Trainer:
         precision = resolve_precision(config.training.precision)
+
+        # Names found in the data (string labels, a Hub ClassLabel) go into the
+        # model config, so the served model answers with them rather than ids.
+        names = getattr(self, "label_names", None)
+        if names and not config.model.label_names:
+            model.config.id2label = dict(enumerate(names))
+            model.config.label2id = {n: i for i, n in enumerate(names)}
 
         training_args = TrainingArguments(
             output_dir=config.training.checkpoint_dir,

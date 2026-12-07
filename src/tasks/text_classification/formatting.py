@@ -2,51 +2,90 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from typing import List, Optional, Sequence
 
-from datasets import Dataset, load_dataset
+from datasets import ClassLabel, Dataset
 from transformers import PreTrainedTokenizer
 
 from ...config.schema import DataConfig
 
 
 def load_classification_dataset(data_cfg: DataConfig, split: str = "train") -> Dataset:
-    """Load a text classification dataset (CSV, JSON, or directory)."""
-    path = data_cfg.train_data_path if split == "train" else data_cfg.val_data_path
-    if path is None:
-        raise ValueError(f"No data path configured for split '{split}'")
+    """Load a split with its columns renamed to ``text`` and ``label``.
 
-    p = Path(path)
+    Labels are left as they are -- strings, integers or a ``ClassLabel`` --
+    because turning strings into ids needs one mapping shared by every split;
+    see :func:`resolve_label_names` and :func:`encode_labels`.
+    """
+    from ...utils.data_sources import load_split
 
-    if p.suffix in (".jsonl", ".json"):
-        ds = load_dataset("json", data_files=str(p), split="train")
-    elif p.suffix == ".csv":
-        ds = load_dataset("csv", data_files=str(p), split="train")
-    elif p.suffix in (".parquet", ".pq"):
-        ds = load_dataset("parquet", data_files=str(p), split="train")
-    elif p.is_dir():
-        files = list(p.glob("*.csv")) + list(p.glob("*.jsonl")) + list(p.glob("*.json"))
-        if files:
-            ext = files[0].suffix
-            fmt = "csv" if ext == ".csv" else "json"
-            ds = load_dataset(fmt, data_files=[str(f) for f in files], split="train")
-        else:
-            ds = load_dataset(str(p), split="train")
-    else:
-        ds = load_dataset(str(p), split="train")
+    ds = load_split(data_cfg, split)
 
-    # Rename columns to standard names if needed
     if data_cfg.text_column != "text" and data_cfg.text_column in ds.column_names:
         ds = ds.rename_column(data_cfg.text_column, "text")
     if data_cfg.label_column != "label" and data_cfg.label_column in ds.column_names:
         ds = ds.rename_column(data_cfg.label_column, "label")
 
-    # Convert string labels to integers if needed
-    if ds.features["label"].dtype == "string":
-        unique_labels = sorted(set(ds["label"]))
-        label_map = {label: i for i, label in enumerate(unique_labels)}
-        ds = ds.map(lambda x: {"label": label_map[x["label"]]})
+    missing = {"text", "label"} - set(ds.column_names)
+    if missing:
+        raise ValueError(
+            f"Classification dataset ({split}) is missing {sorted(missing)}. "
+            f"Available: {ds.column_names}. Set data.text_column and "
+            f"data.label_column to the dataset's column names."
+        )
+    return ds
 
+
+def resolve_label_names(
+    train_ds: Dataset, configured: Optional[Sequence[str]] = None,
+) -> Optional[List[str]]:
+    """The names of label ids ``0..n-1``, decided once from the training split.
+
+    In order of preference: ``model.label_names`` from the config; the names
+    of a Hub dataset's ``ClassLabel`` feature; the sorted distinct string
+    labels.  Integer labels without names give ``None``.
+
+    Deciding this per split used to give a different mapping whenever the
+    validation split lacked a class -- ``{"neg": 0, "pos": 1}`` against
+    ``{"pos": 0}`` -- and the validation metrics were silently wrong.
+    """
+    if configured:
+        return list(configured)
+    feature = train_ds.features["label"]
+    if isinstance(feature, ClassLabel):
+        return list(feature.names)
+    if getattr(feature, "dtype", None) in ("string", "large_string"):
+        return sorted(set(train_ds["label"]))
+    return None
+
+
+def encode_labels(
+    ds: Dataset, label_names: Optional[Sequence[str]], num_labels: int, split: str,
+) -> Dataset:
+    """Integer label ids in ``[0, num_labels)``, using the shared mapping."""
+    feature = ds.features["label"]
+
+    if getattr(feature, "dtype", None) in ("string", "large_string"):
+        if not label_names:
+            raise ValueError(f"String labels in the {split} split but no label names to map them with.")
+        label2id = {name: i for i, name in enumerate(label_names)}
+        unknown = sorted(set(ds["label"]) - set(label2id))
+        if unknown:
+            raise ValueError(
+                f"The {split} split has labels {unknown} that the training "
+                f"labels {list(label_names)} do not. Set model.label_names to "
+                f"the full list of classes."
+            )
+        ds = ds.map(lambda x: {"label": label2id[x["label"]]})
+        ds = ds.cast_column("label", ClassLabel(names=list(label_names)))
+
+    ids = set(ds["label"])
+    bad = sorted(i for i in ids if not 0 <= int(i) < num_labels)
+    if bad:
+        raise ValueError(
+            f"The {split} split has label ids {bad} outside [0, {num_labels}). "
+            f"Set model.num_labels to the number of classes."
+        )
     return ds
 
 

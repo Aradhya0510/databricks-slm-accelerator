@@ -16,6 +16,7 @@ from ...config.schema import PipelineConfig
 from ...model.loader import load_model_and_tokenizer
 from ...model.peft_utils import apply_peft
 from ...registry import TaskRegistry
+from ...utils.data_sources import has_validation_source
 from ...utils.environment import resolve_precision
 from ..base import BaseTask
 from .formatting import load_preference_dataset
@@ -48,7 +49,7 @@ class DPOTask(BaseTask):
     ) -> Tuple[Dataset, Optional[Dataset]]:
         train_ds = load_preference_dataset(config.data, split="train")
         val_ds = None
-        if config.data.val_data_path or config.data.val_table:
+        if has_validation_source(config.data):
             val_ds = load_preference_dataset(config.data, split="val")
         elif config.data.val_split_ratio > 0:
             split = train_ds.train_test_split(

@@ -25,6 +25,11 @@ class EvaluationEngine:
 
     def __init__(self, config: PipelineConfig):
         self.config = config
+        # An adapter artifact reloads its base model, and a Hub dataset or
+        # tokenizer may be gated.
+        from ..utils.hub import configure_hub_access
+
+        configure_hub_access(config.hub)
 
     # ------------------------------------------------------------------
     # Model loading
@@ -102,13 +107,7 @@ class EvaluationEngine:
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
 
-        eval_path = self.config.data.val_data_path or self.config.data.train_data_path
-        from ..tasks.instruction_tuning.formatting import load_dataset_from_config
-        from ..config.schema import DataConfig
-
-        temp_cfg = self.config.data.model_copy()
-        temp_cfg.train_data_path = eval_path
-        ds = load_dataset_from_config(temp_cfg, split="train")
+        ds = self._eval_dataset()
 
         if len(ds) > max_samples:
             ds = ds.select(range(max_samples))
@@ -207,16 +206,35 @@ class EvaluationEngine:
         self._save_results(result, "generation_quality.json")
         return result
 
+    def _eval_dataset(self):
+        """The held-out data, from whichever source the config names.
+
+        With a validation source, that source.  Without one, training split
+        validation off the training data with ``val_split_ratio`` and the
+        config's seed, so the same split is recreated here.  This used to fall
+        back to the head of the *training* data, scoring the model on
+        examples it had been trained on.
+        """
+        from ..utils.data_sources import has_validation_source, load_split
+
+        data = self.config.data
+        if has_validation_source(data):
+            return load_split(data, "val")
+
+        ds = load_split(data, "train")
+        if data.val_split_ratio > 0:
+            return ds.train_test_split(
+                test_size=data.val_split_ratio, seed=self.config.training.seed,
+            )["test"]
+        print("Warning: no held-out data configured; evaluating on training data.")
+        return ds
+
     def _extract_prompts_from_data(self, max_samples: int) -> List[str]:
         """Pull prompts from the configured dataset for evaluation."""
-        eval_path = self.config.data.val_data_path or self.config.data.train_data_path
-        from ..tasks.instruction_tuning.formatting import load_dataset_from_config
-        temp_cfg = self.config.data.model_copy()
-        temp_cfg.train_data_path = eval_path
-
         try:
-            ds = load_dataset_from_config(temp_cfg, split="train")
-        except Exception:
+            ds = self._eval_dataset()
+        except Exception as exc:  # noqa: BLE001 - generation still gets prompts
+            print(f"Warning: could not load evaluation data ({exc}); using built-in prompts.")
             return ["Tell me about machine learning.", "Explain quantum computing."]
 
         prompts = []

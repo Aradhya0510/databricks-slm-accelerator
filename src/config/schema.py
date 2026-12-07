@@ -91,7 +91,7 @@ class ModelConfig(BaseModel):
 class DataConfig(BaseModel):
     model_config = {"extra": "allow", "protected_namespaces": ()}
 
-    # Either a path or a table must be supplied; validated below.
+    # Exactly one training source: a path, a UC table or a Hub dataset.
     train_data_path: Optional[str] = None
     val_data_path: Optional[str] = None
     test_data_path: Optional[str] = None
@@ -100,6 +100,15 @@ class DataConfig(BaseModel):
     # a file, so training data can keep its lineage and governance.
     train_table: Optional[str] = None
     val_table: Optional[str] = None
+
+    # A Hugging Face Hub dataset ("org/name"), as a third kind of source.
+    # Gated datasets need hub.token_secret.  Without hub_val_split, validation
+    # is split off the training split by val_split_ratio.
+    hub_dataset: Optional[str] = None
+    hub_dataset_config: Optional[str] = None
+    hub_train_split: str = "train"
+    hub_val_split: Optional[str] = None
+    hub_revision: Optional[str] = None
 
     data_format: str = "alpaca"  # alpaca, sharegpt, preference, csv
     max_seq_length: int = 2048
@@ -136,12 +145,24 @@ class DataConfig(BaseModel):
         return v
 
     @model_validator(mode="after")
-    def _require_a_training_source(self) -> "DataConfig":
-        if not self.train_data_path and not self.train_table:
+    def _require_one_training_source(self) -> "DataConfig":
+        sources = [
+            name for name, value in (
+                ("data.train_data_path", self.train_data_path),
+                ("data.train_table", self.train_table),
+                ("data.hub_dataset", self.hub_dataset),
+            ) if value
+        ]
+        if not sources:
             raise ValueError(
-                "No training data configured: set either data.train_data_path "
-                "(a file or directory) or data.train_table (a Unity Catalog "
-                "catalog.schema.table reference)."
+                "No training data configured: set one of data.train_data_path "
+                "(a file or directory), data.train_table (a Unity Catalog "
+                "catalog.schema.table) or data.hub_dataset (a Hugging Face Hub "
+                "dataset, org/name)."
+            )
+        if len(sources) > 1:
+            raise ValueError(
+                f"Set only one training source; got {', '.join(sources)}."
             )
         return self
 
@@ -335,6 +356,37 @@ class MonitoringConfig(BaseModel):
 # Top-level pipeline config
 # ---------------------------------------------------------------------------
 
+class HubConfig(BaseModel):
+    """Hugging Face Hub access.  See src/utils/hub.py."""
+
+    model_config = {"extra": "allow", "protected_namespaces": ()}
+
+    # A Databricks secret holding a Hugging Face token, as "scope/key".  Needed
+    # for gated models (Llama, Gemma, Mistral, ...), private repos and pushing.
+    token_secret: Optional[str] = None
+
+    # Publish the trained model to this Hub repo ("org/name") after training.
+    push_to_hub: Optional[str] = None
+    push_private: bool = True
+
+    @field_validator("token_secret")
+    @classmethod
+    def _validate_secret_ref(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
+        scope, sep, key = v.partition("/")
+        if not sep or not scope or not key or "/" in key:
+            raise ValueError(f"hub.token_secret must be 'scope/key', got {v!r}")
+        return v
+
+    @field_validator("push_to_hub")
+    @classmethod
+    def _validate_repo_id(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None and v.count("/") != 1:
+            raise ValueError(f"hub.push_to_hub must be a Hub repo id 'org/name', got {v!r}")
+        return v
+
+
 class PipelineConfig(BaseModel):
     model_config = {"extra": "allow", "protected_namespaces": ()}
 
@@ -345,6 +397,7 @@ class PipelineConfig(BaseModel):
     output: OutputConfig = OutputConfig()
     serving: ServingConfig = ServingConfig()
     monitoring: MonitoringConfig = MonitoringConfig()
+    hub: HubConfig = HubConfig()
 
     @classmethod
     def from_yaml(cls, path: Union[str, Path]) -> "PipelineConfig":

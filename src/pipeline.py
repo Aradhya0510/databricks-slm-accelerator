@@ -169,8 +169,11 @@ def package(
     PyFunc's URI there.
     """
     from .serving.registration import log_serving_model
+    from .utils.hub import configure_hub_access
 
     config = load_pipeline_config(config_path)
+    # An adapter artifact is reassembled on its base model, from the Hub.
+    configure_hub_access(config.hub)
     task_type = config.model.task_type
 
     from_manifest = not run_id

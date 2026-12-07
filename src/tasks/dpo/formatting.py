@@ -6,36 +6,18 @@ The DPOTrainer expects columns named ``prompt``, ``chosen``, ``rejected``.
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Dict, List
 
-from datasets import Dataset, load_dataset
+from datasets import Dataset
 
 from ...config.schema import DataConfig
 
 
 def load_preference_dataset(data_cfg: DataConfig, split: str = "train") -> Dataset:
     """Load a preference dataset and rename columns to DPOTrainer's convention."""
-    path = data_cfg.train_data_path if split == "train" else data_cfg.val_data_path
-    if path is None:
-        raise ValueError(f"No data path configured for split '{split}'")
+    from ...utils.data_sources import load_split
 
-    p = Path(path)
-
-    if p.suffix in (".jsonl", ".json"):
-        ds = load_dataset("json", data_files=str(p), split="train")
-    elif p.suffix == ".csv":
-        ds = load_dataset("csv", data_files=str(p), split="train")
-    elif p.suffix in (".parquet", ".pq"):
-        ds = load_dataset("parquet", data_files=str(p), split="train")
-    elif p.is_dir():
-        json_files = list(p.glob("*.jsonl")) + list(p.glob("*.json"))
-        if json_files:
-            ds = load_dataset("json", data_files=[str(f) for f in json_files], split="train")
-        else:
-            ds = load_dataset(str(p), split="train")
-    else:
-        ds = load_dataset(str(p), split="train")
+    ds = load_split(data_cfg, split)
 
     column_mapping = {}
     if data_cfg.prompt_column != "prompt" and data_cfg.prompt_column in ds.column_names:

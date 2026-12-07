@@ -34,6 +34,7 @@ from ..utils.environment import (
     pin_single_gpu,
     world_size,
 )
+from ..utils.hub import configure_hub_access, explain_hub_errors
 from ..utils.manifest import write_run_manifest
 from .callbacks import EarlyStoppingCallback, VolumeCheckpointCallback, find_latest_checkpoint
 
@@ -105,6 +106,7 @@ class TrainingEngine:
         is_writer = is_rank_zero()
 
         set_seed(config.training.seed)
+        configure_hub_access(config.hub)
 
         # --- lazily import only the required task to avoid pulling heavy
         # dependencies (e.g. trl for DPO) when they are not needed ---
@@ -118,7 +120,10 @@ class TrainingEngine:
         task = TaskRegistry.get(task_type)
 
         # --- model + tokenizer (quantization + PEFT applied inside task) ---
-        model, tokenizer = task.load_model_and_tokenizer(config)
+        # Gated or missing Hub repos fail deep inside from_pretrained;
+        # explain_hub_errors turns that into a message naming the fix.
+        with explain_hub_errors(config.model.model_name):
+            model, tokenizer = task.load_model_and_tokenizer(config)
 
         # --- datasets ---
         train_ds, val_ds = task.prepare_datasets(config, tokenizer)
@@ -191,6 +196,17 @@ class TrainingEngine:
                     artifact_format=config.mlflow.artifact_format,
                 )
                 mlflow.log_param(LOGGED_MODEL_PARAM, model_uri)
+                if config.hub.push_to_hub:
+                    from ..serving.artifacts import resolve_model_dir
+                    from ..utils.hub import push_folder_to_hub
+
+                    # The logged artifact: merged weights or an adapter,
+                    # whichever mlflow.artifact_format chose.
+                    folder, _ = resolve_model_dir(model_uri=model_uri)
+                    url = push_folder_to_hub(
+                        folder, config.hub.push_to_hub, private=config.hub.push_private,
+                    )
+                    mlflow.set_tag("hub_repo", url)
 
             if is_writer and config.training.volume_checkpoint_dir:
                 mlflow.log_param("checkpoint_dir", config.training.volume_checkpoint_dir)
