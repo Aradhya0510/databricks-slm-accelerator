@@ -110,6 +110,10 @@ _MODEL_TYPE_FAMILIES = {
     "qwen2_moe": "qwen",
     "qwen3": "qwen",
     "qwen3_moe": "qwen",
+    # Qwen3.5 is hybrid: its full-attention and MLP layers carry the Qwen
+    # names; the linear-attention layers (in_proj_*) are not targeted.
+    "qwen3_5": "qwen",
+    "qwen3_5_text": "qwen",
 }
 
 _NAME_PATTERNS = [

@@ -63,10 +63,10 @@ Each task supports LoRA or QLoRA (4-bit or 8-bit via bitsandbytes) or full fine-
 
 Replace the `<catalog>/<schema>/<volume>` placeholders, and set `output.results_dir` to a Volume path, since every stage reads the run manifest from there.
 
-**2. Choose it in one place.** `jobs/air/pipeline.env` names the config that every stage of the pipeline runs:
+**2. Choose it in one place.** `jobs/air/pipeline.env` names the config that every stage of the pipeline runs. It ships pointing at `sft_phi3_config.yaml`; change the default to your config:
 
 ```bash
-SLM_CONFIG_PATH="${SLM_CONFIG_PATH:-configs/classification_qwen_hub_config.yaml}"
+SLM_CONFIG_PATH="${SLM_CONFIG_PATH:-configs/sft_phi3_config.yaml}"
 ```
 
 **3. Run it**, using whichever of these fits:
@@ -86,7 +86,7 @@ databricks air run -f air/train.yaml --watch \
     --override env_variables.SLM_CONFIG_PATH=configs/dpo_phi3_config.yaml
 ```
 
-To work interactively, open `notebooks/01`–`05`, attach them to AI Runtime with the **AI v6** environment, and run them in order. The Streamlit app in `lakehouse_app/` does the same from a browser.
+To work interactively, open `notebooks/01`–`05`, attach them to AI Runtime with the **AI v6** environment, and run them in order. The Streamlit app in `lakehouse_app/` covers the same lifecycle from a browser: it runs the deployed pipeline or launches a one-off training job, then registers, deploys, tests and monitors.
 
 ## Architecture
 
@@ -302,7 +302,7 @@ Any Hugging Face causal LM should work. The model family is detected from the ch
 | Llama 3.x | `llama` | `q,k,v,o,gate,up,down_proj` |
 | Mistral / Mixtral | `mistral`, `mixtral` | same |
 | Gemma 2 / 3 | `gemma`, `gemma2`, `gemma3` | same |
-| Qwen 2.5 / 3 | `qwen2`, `qwen3`, MoE variants | same |
+| Qwen 2.5 / 3 / 3.5 | `qwen2`, `qwen3`, `qwen3_5`, MoE variants | same (Qwen3.5's linear-attention layers are not targeted) |
 | Phi-3 / Phi-3.5 / Phi-4 | `phi3` | `qkv_proj, o_proj, gate_up_proj, down_proj` |
 | Phi-2 | `phi` | `q,k,v_proj, dense, fc1, fc2` |
 | **Anything else** | — | PEFT's `all-linear` |
@@ -328,7 +328,7 @@ The other families in the table above are expected to work through the same code
 
 ## Extending
 
-**A new task.** Create `src/tasks/<name>/__init__.py`, implement `BaseTask` (`load_model_and_tokenizer`, `prepare_datasets`, `create_trainer`, `compute_metrics`) and decorate it with `@TaskRegistry.register("<name>")`. Then add the module to `_TASK_MODULES` in `src/engine/engine.py`. Load data with `src.utils.data_sources.load_split` so the task gets files, tables and Hub datasets for free.
+**A new task.** Create `src/tasks/<name>/__init__.py`, subclass `BaseTask` (implement `load_model_and_tokenizer`, `prepare_datasets` and `create_trainer`, and override `compute_metrics` if the task has its own metrics) and decorate it with `@TaskRegistry.register("<name>")`. Then add the module to `_TASK_MODULES` in `src/engine/engine.py`. Load data with `src.utils.data_sources.load_split` so the task gets files, tables and Hub datasets for free.
 
 **A new model family.** Usually unnecessary, because unknown architectures train with `all-linear` LoRA. To choose the targets or fix padding behaviour, add a `ModelFamilyConfig` to `_FAMILY_CONFIGS` in `src/model/adapters.py` and map its `model_type` in `_MODEL_TYPE_FAMILIES`.
 
@@ -336,7 +336,7 @@ The other families in the table above are expected to work through the same code
 
 ## Running on AI Runtime
 
-Jobs and notebooks start from the **AI v6** environment (`databricks_ai_v6`), which provides torch, transformers and accelerate. `requirements_runtime.txt` adds trl, peft, bitsandbytes and datasets on top, as version floors, so the environment keeps its CUDA-matched torch. A test keeps that list identical in the bundle and in `air/`.
+Jobs and notebooks start from the **AI v6** environment (`databricks_ai_v6`), which provides torch, transformers and accelerate. `requirements_runtime.txt` adds trl, peft, bitsandbytes, datasets, sentencepiece and rouge-score on top, as version floors so the environment keeps its CUDA-matched torch, plus a `pyarrow` ceiling. A test keeps that list identical in the bundle and in `air/`.
 
 | `accelerator_type` | GPUs | Training |
 |---|---|---|
@@ -356,7 +356,7 @@ An AI Runtime task runs for at most two days. For longer fine-tunes, set `traini
 │   ├── engine/                    # TrainingEngine, torchrun relaunch, Volume checkpoints
 │   ├── model/                     # loader (quantization), peft_utils (LoRA), adapters (families)
 │   ├── tasks/                     # instruction_tuning, dpo, text_classification
-│   ├── evaluation/engine.py       # Perplexity, generation quality, classification metrics
+│   ├── evaluation/engine.py       # Perplexity and generation quality (ROUGE)
 │   ├── serving/                   # Artifacts, PyFunc wrappers, UC registration, deployment
 │   ├── monitoring/                # Endpoint health from system tables
 │   ├── utils/
@@ -386,7 +386,7 @@ pip install -r requirements.txt -e ".[dev]"
 HF_HUB_OFFLINE=1 pytest
 ```
 
-The suite is offline and CPU-only by design. Models are built from configs in code, Hub datasets are built in memory, and the Databricks SDK and Hub clients are stubbed. It covers the end-to-end pipeline (train → evaluate → package → register → deploy against a local MLflow store), the manifest guards, the bundle definition and the Hub integration.
+The suite is offline and CPU-only by design. Models are built from configs in code, Hub datasets are built in memory, and the Databricks SDK and Hub clients are stubbed. It covers the end-to-end pipeline (train → evaluate → package → register → deploy, against a local MLflow store with Model Serving stubbed), the manifest guards, the bundle definition and the Hub integration.
 
 ## License
 

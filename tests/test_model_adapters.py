@@ -33,6 +33,9 @@ def test_family_detection(model_name, expected):
     ("phi-3", "Phi3Config", {"num_key_value_heads": 2, "pad_token_id": 0}),
     ("llama", "LlamaConfig", {"num_key_value_heads": 2}),
     ("qwen", "Qwen2Config", {"num_key_value_heads": 2}),
+    ("mistral", "MistralConfig", {"num_key_value_heads": 2}),
+    ("gemma", "GemmaConfig", {"num_key_value_heads": 2, "head_dim": 16}),
+    ("gemma", "Gemma2Config", {"num_key_value_heads": 2, "head_dim": 16}),
 ])
 def test_family_target_modules_exist_in_the_real_architecture(family, config_cls, kwargs):
     """Checked against transformers' own modules, not a hand-copied list.
@@ -101,3 +104,9 @@ def test_every_family_declares_target_modules():
     for family, cfg in _FAMILY_CONFIGS.items():
         assert cfg.lora_target_modules, f"{family} has no LoRA target modules"
         assert cfg.padding_side in {"left", "right"}
+
+
+def test_every_mapped_model_type_names_a_known_family():
+    from src.model.adapters import _MODEL_TYPE_FAMILIES
+
+    assert set(_MODEL_TYPE_FAMILIES.values()) <= set(_FAMILY_CONFIGS)
