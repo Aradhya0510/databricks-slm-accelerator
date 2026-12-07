@@ -5,12 +5,15 @@
 # MAGIC Fine-tune a small language model using the SLM accelerator.
 # MAGIC Supports SFT (instruction tuning), DPO, and text classification.
 # MAGIC
-# MAGIC Attach this notebook to **AI Runtime** (serverless GPU). An A10 trains the
-# MAGIC shipped configs; on an 8xH100 node training runs one process per GPU.
+# MAGIC Attach this notebook to **AI Runtime** (serverless GPU)
+# MAGIC with the **AI v6** base environment, which ships torch and the Hugging
+# MAGIC Face stack; the cell below adds what it lacks.
+# MAGIC An A10 trains the shipped configs; on an 8xH100 node training runs one
+# MAGIC process per GPU.
 
 # COMMAND ----------
 
-# MAGIC %pip install -q -r ../requirements.txt
+# MAGIC %pip install -q -r ../requirements_runtime.txt
 
 # COMMAND ----------
 

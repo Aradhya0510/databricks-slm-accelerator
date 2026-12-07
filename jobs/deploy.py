@@ -1,47 +1,67 @@
-# Databricks notebook source
-# MAGIC %md
-# MAGIC # Deploy
-# MAGIC
-# MAGIC Job task: point a Model Serving endpoint at a registered model version and
-# MAGIC wait until it is ready. Runs on serverless CPU: it only calls the serving
-# MAGIC API, and an endpoint can take half an hour to come up.
-# MAGIC
-# MAGIC **Parameters:** `config_path`, `model_version` (from the register task),
-# MAGIC `model_name`, `endpoint_name` (both default to the config's `serving` section).
+"""Register the packaged model to Unity Catalog, then serve it.
 
-# COMMAND ----------
+Usage:
+    python jobs/deploy.py --model_name main.slm.phi3_sft --expected_run_name prod-train
+    python jobs/deploy.py --model_name main.slm.phi3_sft --model_version 3   # an existing version
 
-# MAGIC %pip install -q pydantic pyyaml databricks-sdk -c ../requirements.txt
+Without --model_version it registers the PyFunc jobs/package.py logged, under
+--model_name, and deploys that version.  Runs on serverless CPU: registering
+is registry calls only, and waiting for an endpoint needs no GPU.  The bundle
+passes each target its own model and endpoint names, and --expected_run_name
+so a run manifest written by another target's training run is refused.
+"""
 
-# COMMAND ----------
+from __future__ import annotations
 
-dbutils.library.restartPython()
-
-# COMMAND ----------
-
-import json
+import argparse
 import os
 import sys
+from pathlib import Path
 
-sys.path.insert(0, os.path.abspath(".."))
+# Support running this file straight from a checkout (the AI Runtime code
+# snapshot at $CODE_SOURCE_PATH, a serverless Python task, `python jobs/...`).
+# Only the project root goes on the path -- adding src/ too would make both
+# `import config` and `import src.config` resolve, to two module objects.
+try:
+    _this_file = Path(__file__).resolve()
+except NameError:  # Databricks spark_python_task exec() context
+    _this_file = Path(sys.argv[0]).resolve() if sys.argv else Path(os.getcwd())
 
-from src import pipeline
+_PROJECT_ROOT = _this_file.parent.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
 
-dbutils.widgets.text("config_path", "configs/sft_phi3_config.yaml")
-dbutils.widgets.text("model_version", "")
-dbutils.widgets.text("model_name", "")
-dbutils.widgets.text("endpoint_name", "")
 
-model_version = dbutils.widgets.get("model_version")
-if not model_version:
-    raise ValueError("model_version is required: the registered version to serve.")
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Register and deploy a fine-tuned SLM")
+    parser.add_argument("--config_path", type=str, default=None,
+                        help="Pipeline config (default: the one chosen in jobs/air/pipeline.env)")
+    parser.add_argument("--model_version", type=str, default=None,
+                        help="Existing version to deploy (default: register the packaged model)")
+    parser.add_argument("--model_name", type=str, default=None,
+                        help="UC model name, catalog.schema.model (default: serving.registered_model_name)")
+    parser.add_argument("--endpoint_name", type=str, default=None,
+                        help="Serving endpoint (default: serving.endpoint_name)")
+    parser.add_argument("--expected_run_name", type=str, default=None,
+                        help="Refuse a run manifest written by any other training run")
+    args = parser.parse_args()
 
-state = pipeline.deploy(
-    dbutils.widgets.get("config_path"),
-    model_version=model_version,
-    model_name=dbutils.widgets.get("model_name") or None,
-    endpoint_name=dbutils.widgets.get("endpoint_name") or None,
-)
+    from src import pipeline
 
-print(state)
-dbutils.notebook.exit(json.dumps(state))
+    result = pipeline.deploy(
+        args.config_path,
+        model_version=args.model_version,
+        model_name=args.model_name,
+        endpoint_name=args.endpoint_name,
+        expected_run_name=args.expected_run_name,
+    )
+    print(f"Endpoint {result['endpoint_name']} is {result['state']}")
+    return 0
+
+
+if __name__ == "__main__":
+    # Exit only on failure. A bare sys.exit(0) is reported as a failed task
+    # when this file is exec'd as a Databricks Python task.
+    _status = main()
+    if _status:
+        sys.exit(_status)

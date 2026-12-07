@@ -1,13 +1,13 @@
 # ---------------------------------------------------------------------------
-# Runtime dependencies for Databricks AI Runtime (serverless GPU, environment 6)
+# The exact dependency set the test suite runs against, in CI and locally.
 #
-# Every notebook installs this file with %pip before importing the project.
-# The Standard environment ships CUDA but not torch or the Hugging Face stack,
-# and AI Runtime notebook jobs do not support adding dependencies through the
-# job's environment, so the notebook is the one place they can come from.
-#
-# Pinned to a set resolved together on an AI Runtime A10 node. Upgrade them
-# together: trl, peft and transformers move in lockstep.
+# On Databricks the pipeline does not install this file: AI Runtime tasks and
+# notebooks start from the databricks_ai_v6 environment and add
+# requirements_runtime.txt on top.  This lock pins the same stack -- resolved
+# together on an AI Runtime A10 node -- so CI exercises what runs there.
+# Upgrade trl, peft and transformers together; they move in lockstep, and the
+# floors in requirements_runtime.txt must stay satisfied by these pins
+# (tests/test_air_runtime.py checks).
 #
 # flash-attn is deliberately absent. It needs a compiled CUDA extension; the
 # loader probes for it and falls back to SDPA.

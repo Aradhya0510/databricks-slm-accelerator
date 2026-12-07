@@ -54,9 +54,8 @@ def test_file_parses(path):
     ast.parse(path.read_text(), filename=str(path))
 
 
-NOTEBOOKS = sorted(
-    [*(REPO / "jobs").glob("*.py"), *(REPO / "notebooks").glob("*.py")]
-)
+NOTEBOOKS = sorted((REPO / "notebooks").glob("*.py"))
+JOB_SCRIPTS = sorted((REPO / "jobs").glob("*.py"))
 
 _HEADER = "# Databricks notebook source"
 _CELL = "# COMMAND ----------"
@@ -85,12 +84,13 @@ def test_magic_cells_hold_only_magic(path):
 
 
 @pytest.mark.parametrize("path", NOTEBOOKS, ids=lambda p: str(p.relative_to(REPO)))
-def test_notebooks_install_from_the_pinned_requirements(path):
-    """Every install goes through requirements.txt, as the full set or as
-    constraints, so a notebook cannot drift onto versions nothing tested."""
+def test_notebooks_install_from_the_runtime_requirements(path):
+    """Notebooks run on the databricks_ai_v6 environment, like the jobs, and add
+    only requirements_runtime.txt -- so a notebook cannot drift onto versions
+    the jobs do not run."""
     for line in path.read_text().splitlines():
         if line.startswith("# MAGIC %pip install"):
-            assert "requirements.txt" in line, f"{path.name}: unpinned install: {line!r}"
+            assert "requirements_runtime.txt" in line, f"{path.name}: unexpected install: {line!r}"
 
 
 @pytest.mark.parametrize("path", NOTEBOOKS, ids=lambda p: str(p.relative_to(REPO)))
@@ -104,3 +104,50 @@ def test_notebooks_do_not_add_src_to_the_path(path):
     assert '"src"' not in source and "'src'" not in source, (
         f"{path.name} appears to add src/ to sys.path"
     )
+
+
+# ---------------------------------------------------------------------------
+# Job entry points
+# ---------------------------------------------------------------------------
+
+def test_there_are_job_scripts():
+    assert {p.name for p in JOB_SCRIPTS} >= {
+        "train.py", "evaluate.py", "package.py", "deploy.py", "monitor.py",
+    }
+
+
+@pytest.mark.parametrize("path", JOB_SCRIPTS, ids=lambda p: p.name)
+def test_job_entry_points_are_scripts_not_notebooks(path):
+    """AI Runtime and serverless Python tasks run these with python, not as notebooks."""
+    assert not path.read_text().startswith(_HEADER), f"{path.name} is a notebook"
+    assert "dbutils" not in path.read_text(), f"{path.name} depends on dbutils"
+
+
+@pytest.mark.parametrize("path", JOB_SCRIPTS, ids=lambda p: p.name)
+def test_job_entry_points_have_no_import_side_effects(path):
+    """Importing a job module must not install packages or start work."""
+    tree = ast.parse(path.read_text(), filename=str(path))
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        dumped = ast.dump(node)
+        assert "check_call" not in dumped, f"{path.name} runs a subprocess at import time"
+        assert "pip" not in dumped.lower() or "pipeline" in dumped, (
+            f"{path.name} may install packages at import time"
+        )
+
+
+@pytest.mark.parametrize("path", JOB_SCRIPTS, ids=lambda p: p.name)
+def test_job_entry_points_do_not_add_src_to_the_path(path):
+    source = path.read_text()
+    assert '"src"' not in source and "'src'" not in source, (
+        f"{path.name} appears to add src/ to sys.path"
+    )
+
+
+@pytest.mark.parametrize("name", ["deploy.py", "monitor.py", "evaluate.py", "package.py"])
+def test_python_task_scripts_exit_only_on_failure(name):
+    """A bare sys.exit(0) is reported as a failed Databricks Python task, which
+    made every healthy monitoring run look like a failed job."""
+    source = (REPO / "jobs" / name).read_text()
+    assert "sys.exit(main())" not in source, f"{name} calls sys.exit with a success code"

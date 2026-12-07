@@ -1,12 +1,14 @@
-"""The bundle stays on serverless compute and its task graph stays wired up.
+"""The bundle and the AI Runtime workload files.
 
-Bundle validation only checks the schema. It accepts a classic cluster, a
-notebook path that does not exist, and a task value read from a task that
-never ran first -- all of which fail at run time, after GPUs are provisioned.
+These are YAML the suite never executes, and bundle validation only checks the
+schema: it accepts a classic cluster, a script that does not exist, and two
+dependency lists that disagree -- all of which fail at run time, after GPUs
+are provisioned.  The invariants are checked here instead.
 """
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -16,14 +18,17 @@ import yaml
 REPO = Path(__file__).resolve().parent.parent
 BUNDLE = yaml.safe_load((REPO / "databricks.yml").read_text())
 JOBS = BUNDLE["resources"]["jobs"]
+PIPELINE = JOBS["slm_finetuning_pipeline"]
+TASKS = {t["task_key"]: t for t in PIPELINE["tasks"]}
+AIR_WORKLOADS = sorted((REPO / "air").glob("*.yaml"))
 
-GPU_STAGES = {"train", "evaluate", "register"}
 ACCELERATORS = {"GPU_1xA10", "GPU_1xH100", "GPU_8xH100", "GPU_8xB300"}
+GPU_STAGES = ["train", "evaluate", "package"]
 
 # Fields that only exist on classic compute.
 _CLASSIC_KEYS = {
     "job_clusters", "job_cluster_key", "new_cluster", "existing_cluster_id",
-    "spark_version", "node_type_id", "spark_python_task", "libraries",
+    "spark_version", "node_type_id",
 }
 
 
@@ -37,88 +42,163 @@ def _keys(node):
             yield from _keys(item)
 
 
-def _tasks():
-    for job_key, job in JOBS.items():
-        for task in job["tasks"]:
-            yield job_key, job, task
+def _requirement_lines(path: Path) -> list[str]:
+    return [
+        line.split("#", 1)[0].strip()
+        for line in path.read_text().splitlines()
+        if line.split("#", 1)[0].strip()
+    ]
 
+
+RUNTIME_REQUIREMENTS = _requirement_lines(REPO / "requirements_runtime.txt")
+
+
+def _environment(job: dict, key: str) -> dict:
+    return next(e["spec"] for e in job["environments"] if e["environment_key"] == key)
+
+
+# ---------------------------------------------------------------------------
+# Compute
+# ---------------------------------------------------------------------------
 
 def test_bundle_defines_no_classic_compute():
     found = _CLASSIC_KEYS & set(_keys(BUNDLE))
     assert not found, f"classic compute fields in databricks.yml: {sorted(found)}"
 
 
-def test_default_accelerator_is_a_real_ai_runtime_type():
-    assert BUNDLE["variables"]["accelerator"]["default"] in ACCELERATORS
+@pytest.mark.parametrize("variable", ["accelerator_type", "stage_accelerator_type"])
+def test_default_accelerators_are_real_ai_runtime_types(variable):
+    assert BUNDLE["variables"][variable]["default"] in ACCELERATORS
 
 
-@pytest.mark.parametrize(
-    "job_key, job, task", list(_tasks()), ids=[f"{j}.{t['task_key']}" for j, _, t in _tasks()],
-)
-def test_notebook_paths_exist(job_key, job, task):
-    path = task["notebook_task"]["notebook_path"]
-    assert (REPO / path).is_file(), f"{job_key}.{task['task_key']}: {path} does not exist"
+def test_the_stages_run_in_order():
+    assert list(TASKS) == ["train", "evaluate", "package", "register_and_deploy"]
+    for upstream, task in zip(list(TASKS), list(TASKS)[1:]):
+        assert TASKS[task]["depends_on"] == [{"task_key": upstream}]
 
 
-def test_gpu_stages_run_on_ai_runtime():
-    job = JOBS["slm_finetuning_pipeline"]
-    environments = {e["environment_key"] for e in job["environments"]}
+@pytest.mark.parametrize("stage", GPU_STAGES)
+def test_gpu_stages_are_ai_runtime_tasks_running_shipped_scripts(stage):
+    task = TASKS[stage]
+    spec = task["ai_runtime_task"]
+    artifact = BUNDLE["artifacts"]["code"]
 
-    for task in job["tasks"]:
-        if task["task_key"] in GPU_STAGES:
-            assert task["compute"]["hardware_accelerator"] == "${var.accelerator}"
-            assert task["environment_key"] in environments
-        else:
-            # Anything else stays off the GPU: an endpoint warming up for half
-            # an hour on an idle accelerator is pure cost.
-            assert "compute" not in task, f"{task['task_key']} should run on serverless CPU"
+    assert task["environment_key"] == "gpu"
+    assert spec["code_source_path"] == artifact["files"][0]["source"]
+    (deployment,) = spec["deployments"]
+    script = REPO / deployment["command_path"]
+    assert script.is_file() and os.access(script, os.X_OK), script
+    assert deployment["command_path"].split("/")[1] in artifact["include"]
 
 
-def test_task_values_are_read_from_upstream_tasks():
-    """A task can only read the values of tasks that have already run."""
-    reference = re.compile(r"\{\{tasks\.([a-z_]+)\.values\.[a-z_]+\}\}")
+def test_code_artifact_includes_only_real_directories():
+    for included in BUNDLE["artifacts"]["code"]["include"]:
+        assert (REPO / included).is_dir(), included
 
-    for job_key, job in JOBS.items():
-        upstream = {
-            t["task_key"]: {d["task_key"] for d in t.get("depends_on", [])}
-            for t in job["tasks"]
-        }
 
-        def ancestors(key):
-            seen = set()
-            stack = list(upstream[key])
-            while stack:
-                parent = stack.pop()
-                if parent not in seen:
-                    seen.add(parent)
-                    stack.extend(upstream[parent])
-            return seen
+def test_every_stage_has_its_own_mlflow_run():
+    names = [TASKS[s]["ai_runtime_task"]["mlflow_run"] for s in GPU_STAGES]
+    assert len(set(names)) == len(names)
 
+
+@pytest.mark.parametrize("job_key, task_key", [
+    ("slm_finetuning_pipeline", "register_and_deploy"),
+    ("slm_endpoint_monitoring", "monitor"),
+])
+def test_serverless_tasks_run_existing_scripts_in_a_defined_environment(job_key, task_key):
+    job = JOBS[job_key]
+    task = next(t for t in job["tasks"] if t["task_key"] == task_key)
+    assert (REPO / task["spark_python_task"]["python_file"]).is_file()
+    assert _environment(job, task["environment_key"])
+
+
+# ---------------------------------------------------------------------------
+# Dependencies
+# ---------------------------------------------------------------------------
+
+def test_gpu_environment_matches_requirements_runtime():
+    spec = _environment(PIPELINE, "gpu")
+    assert spec["base_environment"] == "databricks_ai_v6"
+    assert spec["dependencies"] == RUNTIME_REQUIREMENTS
+
+
+@pytest.mark.parametrize("path", AIR_WORKLOADS, ids=lambda p: p.name)
+def test_air_workload_environment_matches_requirements_runtime(path):
+    workload = yaml.safe_load(path.read_text())
+    assert workload["environment"]["version"] == "databricks_ai_v6"
+    assert workload["environment"]["dependencies"] == RUNTIME_REQUIREMENTS
+
+
+def test_runtime_requirements_never_pin_torch():
+    """Overriding the environment's CUDA-matched torch build breaks it."""
+    names = {re.split(r"[<>=!~ ]", r, maxsplit=1)[0].lower() for r in RUNTIME_REQUIREMENTS}
+    assert "torch" not in names
+
+
+def test_the_lock_ci_runs_satisfies_the_runtime_floors():
+    """CI installs requirements.txt; it must be a set the runtime floors accept."""
+    from packaging.requirements import Requirement
+
+    pins = {}
+    for line in _requirement_lines(REPO / "requirements.txt"):
+        req = Requirement(line)
+        (spec,) = req.specifier
+        pins[req.name.lower()] = spec.version
+
+    for line in RUNTIME_REQUIREMENTS:
+        req = Requirement(line)
+        name = req.name.lower()
+        assert name in pins, f"{name} is required at runtime but not pinned in requirements.txt"
+        assert req.specifier.contains(pins[name]), (
+            f"requirements.txt pins {name}=={pins[name]}, outside the runtime's {req.specifier}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# AI Runtime workloads (`databricks air run`)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("path", AIR_WORKLOADS, ids=lambda p: p.name)
+def test_air_workload_runs_a_script_that_ships_in_the_snapshot(path):
+    workload = yaml.safe_load(path.read_text())
+    snapshot = workload["code_source"]["snapshot"]
+    root = (path.parent / snapshot["root_path"]).resolve()
+    assert root == REPO
+
+    script = re.search(r"\$CODE_SOURCE_PATH/(\S+)", workload["command"]).group(1)
+    assert (root / script).is_file()
+    assert script.split("/", 1)[0] in snapshot["include_paths"]
+    assert re.fullmatch(r"[A-Za-z0-9_-]{1,100}", workload["experiment_name"])
+
+
+# ---------------------------------------------------------------------------
+# One config source
+# ---------------------------------------------------------------------------
+
+def test_pipeline_config_has_one_source():
+    """The serverless stages must not take a config the GPU stages don't see."""
+    assert "config_path" not in BUNDLE["variables"]
+    for job in JOBS.values():
+        assert "parameters" not in job, "job parameters cannot reach an ai_runtime_task"
         for task in job["tasks"]:
-            params = task["notebook_task"].get("base_parameters", {})
-            for value in params.values():
-                for source in reference.findall(str(value)):
-                    assert source in ancestors(task["task_key"]), (
-                        f"{job_key}.{task['task_key']} reads {source}'s values "
-                        f"but does not run after it"
-                    )
+            params = task.get("spark_python_task", {}).get("parameters", [])
+            assert "--config_path" not in params, task["task_key"]
 
 
-def _widgets(task):
-    source = (REPO / task["notebook_task"]["notebook_path"]).read_text()
-    return set(re.findall(r'dbutils\.widgets\.\w+\("([a-z_]+)"', source))
+def test_pipeline_env_default_config_exists(monkeypatch):
+    from src.utils.pipeline_env import pipeline_config_path
+
+    monkeypatch.delenv("SLM_CONFIG_PATH", raising=False)
+    path = pipeline_config_path(REPO)
+    assert path.is_file()
+    assert path.parent == REPO / "configs"
 
 
-@pytest.mark.parametrize(
-    "job_key, job, task", list(_tasks()), ids=[f"{j}.{t['task_key']}" for j, _, t in _tasks()],
-)
-def test_every_parameter_a_task_is_given_is_a_widget_it_reads(job_key, job, task):
-    """A parameter with no matching widget is dropped without an error, so a
-    misspelt hand-off would leave the next stage running on its default."""
-    widgets = _widgets(task)
-    assert "config_path" in widgets, f"{task['task_key']} ignores config_path"
-    for name in task["notebook_task"].get("base_parameters", {}):
-        assert name in widgets, f"{job_key}.{task['task_key']} is passed {name} but never reads it"
+def test_environment_overrides_pipeline_env_like_the_shell_does(monkeypatch):
+    from src.utils.pipeline_env import pipeline_config_path
+
+    monkeypatch.setenv("SLM_CONFIG_PATH", "configs/sft_llama3_config.yaml")
+    assert pipeline_config_path(REPO) == REPO / "configs/sft_llama3_config.yaml"
 
 
 # ---------------------------------------------------------------------------
@@ -128,6 +208,9 @@ def test_every_parameter_a_task_is_given_is_a_widget_it_reads(job_key, job, task
 # When dev and prod resolved to the same UC model and endpoint, running the dev
 # pipeline moved prod's "champion" alias and redeployed prod's endpoint.
 
+TARGETS = sorted(BUNDLE["targets"])
+
+
 def _resolved(target: str) -> dict:
     """Variable values for *target*: defaults overlaid with its overrides."""
     values = {k: v.get("default") for k, v in BUNDLE["variables"].items()}
@@ -135,24 +218,43 @@ def _resolved(target: str) -> dict:
     return values
 
 
-TARGETS = sorted(BUNDLE["targets"])
+@pytest.mark.parametrize("key", ["experiment_name", "endpoint_name"])
+def test_every_target_has_its_own(key):
+    resolved = {t: _resolved(t)[key] for t in TARGETS}
+    assert len(set(resolved.values())) == len(TARGETS), resolved
 
 
 def test_every_target_registers_its_own_model():
-    models = {
-        t: "{catalog}.{schema}.{model_name}".format(**_resolved(t)) for t in TARGETS
-    }
+    models = {t: "{catalog}.{schema}.{model_name}".format(**_resolved(t)) for t in TARGETS}
     assert len(set(models.values())) == len(TARGETS), models
-
-
-def test_every_target_deploys_its_own_endpoint():
-    endpoints = {t: _resolved(t)["endpoint_name"] for t in TARGETS}
-    assert len(set(endpoints.values())) == len(TARGETS), endpoints
 
 
 def test_unqualified_defaults_point_at_dev_not_prod():
     """A target added without overrides must not inherit prod's resources."""
     defaults = {k: v.get("default") for k, v in BUNDLE["variables"].items()}
     prod = _resolved("prod")
-    for key in ("schema", "endpoint_name"):
+    for key in ("experiment_name", "schema", "endpoint_name"):
         assert defaults[key] != prod[key], f"default {key} is prod's"
+
+
+def test_registration_receives_the_targets_model_name():
+    """The GPU stages cannot be given it; the serverless task that registers is."""
+    params = TASKS["register_and_deploy"]["spark_python_task"]["parameters"]
+    assert params[params.index("--model_name") + 1] == "${var.catalog}.${var.schema}.${var.model_name}"
+    assert params[params.index("--endpoint_name") + 1] == "${var.endpoint_name}"
+
+
+def test_deploy_only_accepts_its_own_targets_training_run():
+    params = TASKS["register_and_deploy"]["spark_python_task"]["parameters"]
+    expected = params[params.index("--expected_run_name") + 1]
+    assert expected == TASKS["train"]["ai_runtime_task"]["mlflow_run"]
+
+
+def test_gpu_stages_share_their_targets_experiment():
+    """Their manifest guard compares experiments, so they must all log to one."""
+    experiments = {TASKS[s]["ai_runtime_task"]["experiment"] for s in GPU_STAGES}
+    assert experiments == {"${var.experiment_name}"}
+
+
+def test_the_pipeline_never_runs_concurrently_with_itself():
+    assert PIPELINE["max_concurrent_runs"] == 1

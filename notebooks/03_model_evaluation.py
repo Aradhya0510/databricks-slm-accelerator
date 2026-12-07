@@ -4,11 +4,13 @@
 # MAGIC
 # MAGIC Evaluate a fine-tuned SLM: perplexity, generation quality, and latency benchmarks.
 # MAGIC
-# MAGIC Attach this notebook to **AI Runtime** (serverless GPU).
+# MAGIC Attach this notebook to **AI Runtime** (serverless GPU)
+# MAGIC with the **AI v6** base environment, which ships torch and the Hugging
+# MAGIC Face stack; the cell below adds what it lacks.
 
 # COMMAND ----------
 
-# MAGIC %pip install -q -r ../requirements.txt
+# MAGIC %pip install -q -r ../requirements_runtime.txt
 
 # COMMAND ----------
 

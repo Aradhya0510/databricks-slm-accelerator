@@ -4,12 +4,15 @@
 # MAGIC
 # MAGIC Register a fine-tuned SLM to Unity Catalog and deploy to Model Serving.
 # MAGIC
-# MAGIC Attach this notebook to **AI Runtime** (serverless GPU): registration loads
-# MAGIC the model, and a model trained in 4-bit needs the GPU kernels to load.
+# MAGIC Attach this notebook to **AI Runtime** (serverless GPU)
+# MAGIC with the **AI v6** base environment, which ships torch and the Hugging
+# MAGIC Face stack; the cell below adds what it lacks.
+# MAGIC Registration loads the model, and a model trained in 4-bit needs the GPU
+# MAGIC kernels to load.
 
 # COMMAND ----------
 
-# MAGIC %pip install -q -r ../requirements.txt
+# MAGIC %pip install -q -r ../requirements_runtime.txt databricks-sdk==0.122.0
 
 # COMMAND ----------
 

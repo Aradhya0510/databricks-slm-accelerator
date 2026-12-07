@@ -1,0 +1,42 @@
+# Evaluate the last training run (found through the run manifest in the
+# config's output.results_dir) on AI Runtime:
+#
+#   databricks air run -f air/evaluate.yaml --watch
+# AI Runtime creates the MLflow run named here and the stage logs into it, so
+# the config's mlflow.experiment_name does not apply to CLI runs.
+# Full field reference: `databricks air run -h config`.
+
+experiment_name: slm-accelerator
+mlflow_run_name: phi3-sft-evaluate
+
+environment:
+  version: databricks_ai_v6
+  # Must match requirements_runtime.txt.
+  dependencies:
+    - trl>=1.17
+    - peft>=0.21
+    - bitsandbytes>=0.50
+    - datasets>=5.2
+    - sentencepiece>=0.2
+    - rouge-score>=0.1.2
+    - pyarrow<25
+
+compute:
+  accelerator_type: GPU_1xA10
+  num_accelerators: 1
+
+code_source:
+  type: snapshot
+  snapshot:
+    root_path: ..
+    include_paths:
+      - src
+      - jobs
+      - configs
+
+env_variables:
+  SLM_CONFIG_PATH: configs/sft_phi3_config.yaml
+
+command: bash $CODE_SOURCE_PATH/jobs/air/evaluate.sh
+
+max_retries: 0

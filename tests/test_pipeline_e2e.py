@@ -186,3 +186,134 @@ def test_text_classification_serves_label_names(tmp_path, tiny_model_dir, tracki
     assert reply["status"] == "success"
     # Without id2label the wrapper can only say "LABEL_1".
     assert reply["label_name"] in {"negative", "positive"}
+
+
+# ---------------------------------------------------------------------------
+# The bundle's stage sequence, through the job scripts and the run manifest
+# ---------------------------------------------------------------------------
+#
+# AI Runtime tasks receive no arguments and pass no task values, so each stage
+# below is run as its job script with only what the bundle gives it, and finds
+# its input in the manifest the previous stage left in output.results_dir.
+
+import runpy  # noqa: E402
+import sys  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+def _run_job(monkeypatch, name, *args):
+    monkeypatch.setattr(sys, "argv", [f"{name}.py", *args])
+    exits = []
+    monkeypatch.setattr(sys, "exit", lambda code=0: exits.append(code))
+    runpy.run_path(str(REPO / "jobs" / f"{name}.py"), run_name="__main__")
+    assert not [c for c in exits if c], f"jobs/{name}.py exited with {exits}"
+
+
+@pytest.fixture
+def bundle_flow(tmp_path, tiny_model_dir, tracking, monkeypatch):
+    """An SFT config whose run is named like the bundle's, and a stubbed endpoint."""
+    data = _jsonl(tmp_path / "sft.jsonl", [
+        {"instruction": "name a primary colour", "input": "", "output": "blue"},
+        {"instruction": "what is two plus two", "input": "", "output": "four"},
+    ] * 8)
+    config = _write_config(tmp_path, tiny_model_dir, "instruction_tuning", data, "alpaca")
+    cfg = yaml.safe_load(config.read_text())
+    cfg["mlflow"]["run_name"] = "prod-train"
+    config.write_text(yaml.safe_dump(cfg))
+
+    deployed = []
+    monkeypatch.setattr(
+        "src.serving.deployment.deploy_endpoint",
+        lambda **kw: deployed.append(kw) or {"endpoint_name": kw["endpoint_name"], "status": "created"},
+    )
+    monkeypatch.setattr(
+        "src.serving.deployment.wait_for_ready",
+        lambda name, **kw: {"endpoint_name": name, "state": "READY", **kw},
+    )
+    monkeypatch.setenv("SLM_CONFIG_PATH", str(config))
+    return {"config": config, "results": tmp_path / "results", "deployed": deployed}
+
+
+def _manifest(flow):
+    from src.utils.manifest import read_run_manifest
+
+    return read_run_manifest(str(flow["results"]))
+
+
+def test_stages_hand_off_through_the_manifest_alone(bundle_flow, monkeypatch):
+    # train: AI Runtime's command script passes only the pipeline config.
+    _run_job(monkeypatch, "train")
+    manifest = _manifest(bundle_flow)
+    assert manifest["run_name"] == "prod-train"
+    assert manifest["task_type"] == "instruction_tuning"
+    run_id = manifest["run_id"]
+
+    # evaluate and package: no run id, found in the manifest.
+    _run_job(monkeypatch, "evaluate", "--eval_type", "perplexity")
+    assert "eval_perplexity" in mlflow.MlflowClient().get_run(run_id).data.metrics
+
+    _run_job(monkeypatch, "package")
+    manifest = _manifest(bundle_flow)
+    assert manifest["serving_model_uri"]
+    assert "model_version" not in manifest, "packaging must not register"
+
+    # register_and_deploy: exactly the arguments the bundle passes.
+    _run_job(
+        monkeypatch, "deploy",
+        "--model_name", "prod_slm", "--endpoint_name", "prod-endpoint",
+        "--expected_run_name", "prod-train",
+    )
+    manifest = _manifest(bundle_flow)
+    version = mlflow.MlflowClient().get_model_version("prod_slm", manifest["model_version"])
+    assert version.run_id == run_id, "no lineage to the training run"
+    assert bundle_flow["deployed"][-1]["registered_model_name"] == "prod_slm"
+    assert bundle_flow["deployed"][-1]["model_version"] == manifest["model_version"]
+
+    served = mlflow.pyfunc.load_model(f"models:/prod_slm/{manifest['model_version']}")
+    assert served.predict([{"prompt": "name a primary colour"}])[0]["status"] == "success"
+
+
+def test_a_retried_deploy_does_not_register_twice(bundle_flow, monkeypatch):
+    _run_job(monkeypatch, "train")
+    _run_job(monkeypatch, "package")
+    args = ("--model_name", "retry_slm", "--endpoint_name", "ep", "--expected_run_name", "prod-train")
+
+    _run_job(monkeypatch, "deploy", *args)
+    _run_job(monkeypatch, "deploy", *args)
+
+    versions = mlflow.MlflowClient().search_model_versions("name='retry_slm'")
+    assert len(versions) == 1
+    assert [d["model_version"] for d in bundle_flow["deployed"]] == ["1", "1"]
+
+
+def test_deploy_refuses_another_targets_manifest(bundle_flow, monkeypatch):
+    from src.utils.manifest import ManifestMismatch
+
+    _run_job(monkeypatch, "train")
+    _run_job(monkeypatch, "package")
+    with pytest.raises(ManifestMismatch, match="prod-train"):
+        _run_job(monkeypatch, "deploy", "--model_name", "x", "--endpoint_name", "ep",
+                 "--expected_run_name", "dev-train")
+    assert bundle_flow["deployed"] == []
+
+
+def test_a_gpu_stage_in_another_targets_experiment_refuses_the_manifest(bundle_flow, monkeypatch):
+    """GPU stages get no arguments; AI Runtime's run for them names their experiment."""
+    from src.utils.manifest import ManifestMismatch
+
+    _run_job(monkeypatch, "train")
+    mlflow.set_experiment("dev-experiment")
+    with mlflow.start_run() as other_target_stage:
+        pass
+    monkeypatch.setenv("MLFLOW_RUN_ID", other_target_stage.info.run_id)
+
+    with pytest.raises(ManifestMismatch, match="experiment"):
+        _run_job(monkeypatch, "package")
+
+
+def test_deploy_without_packaging_says_what_is_missing(bundle_flow, monkeypatch):
+    _run_job(monkeypatch, "train")
+    with pytest.raises(RuntimeError, match="package stage"):
+        _run_job(monkeypatch, "deploy", "--model_name", "x", "--endpoint_name", "ep")

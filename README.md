@@ -23,44 +23,63 @@ Any HuggingFace causal LM works out of the box. Pre-configured adapter configs f
 
 ## Quick Start
 
-The pipeline ships as a Databricks Asset Bundle. Point a config's data paths at
-your Unity Catalog volume, then deploy and run it:
+The pipeline ships as a Databricks Asset Bundle. Choose a config in
+`jobs/air/pipeline.env`, point its data paths at your Unity Catalog volume, and
+set its `output.results_dir` to a volume path; then deploy and run it:
 
 ```bash
 databricks bundle deploy --target dev
 databricks bundle run slm_finetuning_pipeline --target dev
 ```
 
-Every bundle variable can be overridden at deploy time, and the job's
-parameters can be overridden for a single run:
+Bundle variables can be overridden at deploy time:
 
 ```bash
 # Train on an 8xH100 node, registering under your own catalog and schema
 databricks bundle deploy --target dev \
-    --var accelerator=GPU_8xH100 --var catalog=my_catalog --var schema=my_schema
+    --var accelerator_type=GPU_8xH100 --var accelerator_count=8 \
+    --var catalog=my_catalog --var schema=my_schema
+```
 
-# Train a different config, once, without redeploying
-databricks bundle run slm_finetuning_pipeline --target dev \
-    --params config_path=configs/dpo_phi3_config.yaml
+To train one config on its own, from your laptop, use `databricks air run`:
+
+```bash
+databricks air run -f air/train.yaml --watch \
+    --override env_variables.SLM_CONFIG_PATH=configs/dpo_phi3_config.yaml
 ```
 
 To work interactively instead, open the notebooks in `notebooks/`, attach them
-to AI Runtime, and run them in order.
+to AI Runtime with the AI v6 base environment, and run them in order.
 
 ## Architecture
 
-The deployed job runs each stage as a notebook task. The GPU stages run on AI
-Runtime, and each provisions its own node, so the model moves between them as
-an MLflow run id rather than a file on local disk:
+The deployed job runs the GPU stages as `ai_runtime_task`s on AI Runtime and
+the rest on serverless CPU:
 
 ```
-train ──run_id──▶ evaluate ──▶ register ──model_version──▶ deploy
-(AI Runtime GPU)  (AI Runtime GPU)  (AI Runtime GPU)          (serverless CPU)
+train ─────▶ evaluate ─────▶ package ─────▶ register_and_deploy
+(AI Runtime)  (AI Runtime)    (AI Runtime)    (serverless CPU)
+      └──────────── run manifest in output.results_dir ────────────┘
 ```
 
-Deployment waits for the serving endpoint to warm up, which can take half an
-hour, so it runs on serverless CPU rather than holding an idle GPU. Monitoring
-is a separate scheduled job, also on serverless CPU.
+An `ai_runtime_task` takes no arguments and cannot pass task values, so the
+stages hand on through a small **run manifest** in the config's
+`output.results_dir`: training records its MLflow run, packaging records the
+serving PyFunc it logged, and registration records the version it created.
+The config is chosen in one place, `jobs/air/pipeline.env`, which every stage
+reads.
+
+**Packaging and registration are separate stages** because only one of them
+needs a GPU. Packaging loads the model -- a merged QLoRA model stays 4-bit,
+which needs CUDA -- wraps it as a PyFunc, and checks it answers. Registration
+is registry calls only, and it is the stage that needs the target's Unity
+Catalog name, which only a serverless task can be given. It then deploys and
+waits for the endpoint, which can take half an hour, without holding a GPU.
+Monitoring is a separate scheduled job on serverless CPU.
+
+The `dev`, `staging` and `prod` targets each have their own experiment, UC
+model and endpoint, and the stages refuse a manifest written by another
+target's training run: deploy by run name, the GPU stages by experiment.
 
 Inside the training stage:
 
@@ -117,12 +136,16 @@ YAML Config → PipelineConfig (Pydantic v2) → TrainingEngine
 │   ├── evaluation/engine.py       # Perplexity, generation quality, benchmarks
 │   ├── serving/                   # PyFunc wrappers, UC registration, deployment
 │   ├── monitoring/                # Endpoint health, request metrics, token stats
+│   ├── utils/manifest.py          # The run manifest the stages hand on through
 │   └── pipeline.py                # One function per job stage
-├── jobs/                          # Job task notebooks (train, evaluate, register, deploy, monitor)
+├── jobs/                          # Stage scripts (train, evaluate, package, deploy, monitor)
+│   └── air/                       # AI Runtime command scripts + pipeline.env (the config)
+├── air/                           # `databricks air run` workloads
 ├── notebooks/                     # Interactive Databricks notebooks (01-05)
 ├── configs/                       # YAML configs per model/task
 ├── databricks.yml                 # Bundle: the pipeline and monitoring jobs
-└── requirements.txt               # Pinned dependencies, installed by every notebook
+├── requirements_runtime.txt       # Added on top of the databricks_ai_v6 environment
+└── requirements.txt               # The pinned lock CI and local development install
 ```
 
 ## Requirements
@@ -132,23 +155,26 @@ YAML Config → PipelineConfig (Pydantic v2) → TrainingEngine
 - **Unity Catalog**: a volume for training data and checkpoints, and a catalog and schema you can register models in.
 - **Model Serving with GPU workloads**, for the deploy stage.
 
-Dependencies come from `requirements.txt`, which each notebook installs with
-`%pip`. AI Runtime's Standard environment provides CUDA but not torch or the
-Hugging Face stack, and its notebook jobs do not take dependencies from the
-job's environment, so the notebooks install them. The versions are pinned to
-a set that resolves together on AI Runtime; upgrade them together.
+Jobs and notebooks start from AI Runtime's **AI v6** environment
+(`databricks_ai_v6`), which ships torch, transformers and accelerate, and add
+`requirements_runtime.txt` on top: trl, peft, bitsandbytes and datasets, as
+floors so the environment keeps its CUDA-matched torch. `requirements.txt` is
+the exact set CI runs, resolved on an AI Runtime node; a test keeps the two
+consistent and keeps the runtime list identical in the bundle and `air/`.
 
 ### Choosing an accelerator
 
-| `accelerator` | GPUs | Training |
+| `accelerator_type` | GPUs | Training |
 |---|---|---|
 | `GPU_1xA10` (default) | 1 × A10, 24 GB | One process. Fits the shipped 4-bit QLoRA configs. |
 | `GPU_1xH100` | 1 × H100, 80 GB | One process. For models or batches an A10 cannot hold. |
 | `GPU_8xH100` | 8 × H100, 80 GB each | One process per GPU (DDP). |
 | `GPU_8xB300` | 8 × B300, 288 GB each | One process per GPU (DDP). Public Preview. |
 
-AI Runtime notebook jobs run for at most two days. For longer fine-tunes, set
-`training.volume_checkpoint_dir` so checkpoints land in a volume.
+AI Runtime tasks run for at most two days. For longer fine-tunes, set
+`training.volume_checkpoint_dir` and `training.resume_from_checkpoint: latest`:
+checkpoints land in a volume, and a retried task resumes from the newest
+complete one instead of starting over.
 
 ## Data Formats
 
@@ -210,13 +236,15 @@ Real DDP needs **one process per GPU**. Letting a single process see several
 GPUs gives `nn.DataParallel` instead — slower, and it reads
 `per_device_train_batch_size` as the *total* batch rather than the per-GPU one.
 
-`TrainingEngine.train()` decides from the GPUs it can see. On a single-GPU
-accelerator it trains in-process. On an 8×H100 or 8×B300 node it launches one
-process per GPU through AI Runtime's
-[`@distributed`](https://docs.databricks.com/machine-learning/ai-runtime/connecting/distributed-training),
-and every rank logs into the one MLflow run that launch creates. Nothing in the
-config changes; select the accelerator in the bundle, or attach the notebook to
-it. Training is single-node: `@distributed` does not span nodes.
+AI Runtime runs `jobs/train.py` once per node. When there is more than one
+process to start -- an 8×H100 or 8×B300 node, or several nodes -- it relaunches
+itself under `torchrun`: standalone on one node, and with c10d rendezvous on
+AI Runtime's `MASTER_ADDR`/`MASTER_PORT` across nodes. Workers are recognised
+by `LOCAL_RANK`, since AI Runtime sets `WORLD_SIZE` per node before any
+launcher runs. Every rank logs into the one MLflow run AI Runtime created.
+
+From a notebook, `TrainingEngine.train()` fans out with `serverless_gpu`'s
+`@distributed` instead. `--num_gpus 1` forces one process, pinned to one GPU.
 
 ## Completion-only loss
 

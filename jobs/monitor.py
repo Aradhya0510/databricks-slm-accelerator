@@ -1,41 +1,67 @@
-# Databricks notebook source
-# MAGIC %md
-# MAGIC # Monitor
-# MAGIC
-# MAGIC Job task: report on a serving endpoint's health, request metrics and token
-# MAGIC usage, and fail on a threshold breach so the job's failure notification
-# MAGIC is the alert. Runs on serverless CPU.
-# MAGIC
-# MAGIC **Parameters:** `config_path` (supplies the thresholds), `endpoint_name`
-# MAGIC (defaults to `serving.endpoint_name`), `fail_on_breach` (`true`/`false`).
+"""Report on a serving endpoint, failing the run on a threshold breach.
 
-# COMMAND ----------
+Usage:
+    python jobs/monitor.py --fail_on_breach
+    python jobs/monitor.py --endpoint_name phi3-sft-endpoint --output_path /Volumes/.../report.json
 
-# MAGIC %pip install -q pydantic pyyaml databricks-sdk -c ../requirements.txt
+Thresholds come from the pipeline config's monitoring section.
+"""
 
-# COMMAND ----------
+from __future__ import annotations
 
-dbutils.library.restartPython()
-
-# COMMAND ----------
-
+import argparse
 import json
 import os
 import sys
+from pathlib import Path
 
-sys.path.insert(0, os.path.abspath(".."))
+# Support running this file straight from a checkout (the AI Runtime code
+# snapshot at $CODE_SOURCE_PATH, a serverless Python task, `python jobs/...`).
+# Only the project root goes on the path -- adding src/ too would make both
+# `import config` and `import src.config` resolve, to two module objects.
+try:
+    _this_file = Path(__file__).resolve()
+except NameError:  # Databricks spark_python_task exec() context
+    _this_file = Path(sys.argv[0]).resolve() if sys.argv else Path(os.getcwd())
 
-from src import pipeline
+_PROJECT_ROOT = _this_file.parent.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
 
-dbutils.widgets.text("config_path", "configs/sft_phi3_config.yaml")
-dbutils.widgets.text("endpoint_name", "")
-dbutils.widgets.dropdown("fail_on_breach", "false", ["true", "false"])
 
-report = pipeline.monitor(
-    dbutils.widgets.get("config_path"),
-    endpoint_name=dbutils.widgets.get("endpoint_name") or None,
-    fail_on_breach=dbutils.widgets.get("fail_on_breach") == "true",
-)
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Monitor a deployed SLM endpoint")
+    parser.add_argument("--config_path", type=str, default=None,
+                        help="Pipeline config (default: the one chosen in jobs/air/pipeline.env)")
+    parser.add_argument("--endpoint_name", type=str, default=None,
+                        help="Serving endpoint (default: serving.endpoint_name)")
+    parser.add_argument("--output_path", type=str, default=None,
+                        help="Also write the report as JSON here")
+    parser.add_argument("--fail_on_breach", action="store_true",
+                        help="Exit non-zero on a threshold breach, so the job's "
+                             "failure notification is the alert")
+    args = parser.parse_args()
 
-print(json.dumps(report, indent=2, default=str))
-dbutils.notebook.exit(json.dumps({"status": report["status"]}))
+    from src import pipeline
+
+    try:
+        report = pipeline.monitor(
+            args.config_path,
+            endpoint_name=args.endpoint_name,
+            output_path=args.output_path,
+            fail_on_breach=args.fail_on_breach,
+        )
+    except pipeline.ThresholdBreach as breach:
+        print(f"BREACH: {breach}")
+        return 1
+
+    print(json.dumps(report, indent=2, default=str))
+    return 0
+
+
+if __name__ == "__main__":
+    # Exit only on failure. A bare sys.exit(0) is reported as a failed task
+    # when this file is exec'd as a Databricks Python task.
+    _status = main()
+    if _status:
+        sys.exit(_status)
