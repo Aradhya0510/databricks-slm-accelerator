@@ -1,7 +1,11 @@
 """Training — Launch jobs and monitor training progress."""
 
-import streamlit as st
+import io
+from datetime import datetime
+
 import pandas as pd
+import streamlit as st
+import yaml
 
 from components.theme import (
     inject_theme,
@@ -67,61 +71,139 @@ with tab_launch:
         st.markdown(f"**Quantization:** {quant}")
         st.markdown(f"**LoRA Rank:** {lora_r}")
 
-    section_title("Pipeline Job")
-    st.caption(
-        "Runs the train → evaluate → register → deploy job that "
-        "`databricks bundle deploy` creates. Training runs on AI Runtime "
-        "(serverless GPU); the accelerator is set in the bundle."
+    section_title("Launch")
+    mode = st.radio(
+        "What to run",
+        ["Train this config on AI Runtime", "Run a deployed pipeline"],
+        horizontal=True,
+        help=(
+            "Training a config creates a one-off AI Runtime job for the config "
+            "above. A deployed pipeline runs train → evaluate → package → "
+            "register & deploy for one bundle target, on the config chosen in "
+            "the bundle's jobs/air/pipeline.env."
+        ),
     )
-    try:
-        pipeline_jobs = _get_client().list_pipeline_jobs()
-    except Exception as e:
-        pipeline_jobs = []
-        st.error(f"Could not list pipeline jobs: {e}")
 
-    if not pipeline_jobs:
-        st.warning(
-            "No deployed pipeline job found. Deploy the bundle first: "
-            "`databricks bundle deploy --target dev`."
+    def _record_launch(run_id, job_id, job_name):
+        StateManager.set_active_training_run(run_id)
+        StateManager.add_training_run(
+            {
+                "run_id": run_id,
+                "job_id": job_id,
+                "job_name": job_name,
+                "model": model_name,
+                "task": task,
+                "status": "RUNNING",
+                "timestamp": datetime.now().isoformat(),
+            }
         )
-        st.stop()
 
-    job_labels = {f"{j['name']} ({j['job_id']})": j for j in pipeline_jobs}
-    selected_job = job_labels[st.selectbox("Job", options=list(job_labels))]
+    if mode == "Run a deployed pipeline":
+        st.caption(
+            "AI Runtime tasks cannot take job parameters, so a pipeline run trains "
+            "the config its bundle was deployed with. To train the config above, "
+            "choose **Train this config on AI Runtime**."
+        )
+        try:
+            pipeline_jobs = _get_client().list_pipeline_jobs()
+        except Exception as e:
+            pipeline_jobs = []
+            st.error(f"Could not list pipeline jobs: {e}")
 
-    config_path = StateManager.get("config_path", "")
-    config_path = st.text_input(
-        "Config Path (relative to the project root)", value=config_path,
-    )
+        if not pipeline_jobs:
+            st.warning(
+                "No deployed pipeline job found. Deploy the bundle first: "
+                "`databricks bundle deploy --target dev`."
+            )
+            st.stop()
 
-    st.markdown('<div style="height:16px;"></div>', unsafe_allow_html=True)
-    if st.button("Launch Training Job", type="primary", use_container_width=True):
-        if not config_path:
-            st.error("Config path is required.")
-        else:
-            with st.status("Launching pipeline run...", expanded=True) as status:
+        job_labels = {f"{j['name']} ({j['job_id']})": j for j in pipeline_jobs}
+        selected_job = job_labels[st.selectbox("Pipeline job", options=list(job_labels))]
+
+        if st.button("Run Pipeline", type="primary", use_container_width=True):
+            with st.status("Starting pipeline run...", expanded=True) as status:
                 try:
-                    client = _get_client()
-                    run_id = client.run_pipeline(
-                        job_id=selected_job["job_id"],
-                        config_path=config_path,
-                    )
-                    StateManager.set_active_training_run(run_id)
-                    StateManager.add_training_run(
-                        {
-                            "run_id": run_id,
-                            "job_id": selected_job["job_id"],
-                            "job_name": selected_job["name"],
-                            "model": model_name,
-                            "task": task,
-                            "status": "RUNNING",
-                        }
-                    )
-                    status.update(label="Job launched", state="complete")
+                    run_id = _get_client().run_pipeline(selected_job["job_id"])
+                    _record_launch(run_id, selected_job["job_id"], selected_job["name"])
+                    status.update(label="Pipeline started", state="complete")
                     st.success(f"Run ID: `{run_id}`")
                 except Exception as e:
                     status.update(label="Launch failed", state="error")
                     st.error(f"Launch failed: {e}")
+
+    else:
+        c1, c2 = st.columns(2)
+        with c1:
+            job_name = st.text_input(
+                "Job Name",
+                value=f"slm_{task}_{datetime.now().strftime('%Y%m%d_%H%M%S')}",
+            )
+        with c2:
+            project_path = st.text_input(
+                "Project Path",
+                value="/Workspace/Users/<username>/databricks-slm-accelerator",
+                help="Workspace path containing jobs/, src/ and requirements_runtime.txt",
+            )
+
+        # The node reads the config from a UC Volume; by default it goes in
+        # the results Volume, which the run manifest already requires.
+        results_dir = config.get("output", {}).get("results_dir", "")
+        default_cfg_dir = f"{results_dir.rstrip('/')}/configs" if results_dir.startswith("/Volumes/") else ""
+        config_dir = st.text_input(
+            "Config Volume folder",
+            value=default_cfg_dir,
+            help="A /Volumes folder the training node can read the config from.",
+        )
+
+        # Accelerator -> GPUs per node. Only the 8-GPU nodes scale out to several nodes.
+        accelerators = {"GPU_1xA10": 1, "GPU_1xH100": 1, "GPU_8xH100": 8, "GPU_8xB300": 8}
+        c1, c2 = st.columns(2)
+        with c1:
+            accelerator_type = st.selectbox(
+                "Accelerator", list(accelerators),
+                help="Serverless GPUs. 8xH100 / 8xB300 train one process per GPU.",
+            )
+        with c2:
+            num_nodes = st.number_input(
+                "Nodes", 1, 8, 1,
+                disabled=accelerators[accelerator_type] == 1,
+                help="Multi-node training is available on the 8-GPU accelerators.",
+            )
+        if accelerators[accelerator_type] == 1:
+            num_nodes = 1
+        accelerator_count = accelerators[accelerator_type] * int(num_nodes)
+
+        if st.button("Launch Training Job", type="primary", use_container_width=True):
+            if "<username>" in project_path:
+                st.error("Update the project path with your actual username.")
+            elif not config_dir.startswith("/Volumes/"):
+                st.error("Set a /Volumes folder for the config: the training node reads it from there.")
+            else:
+                with st.status("Creating job and uploading config...", expanded=True) as status:
+                    try:
+                        client = _get_client()
+                        remote_cfg = f"{config_dir.rstrip('/')}/{job_name}.yaml"
+                        cfg_bytes = yaml.safe_dump(config, sort_keys=False).encode()
+                        client.workspace_client.files.upload(remote_cfg, io.BytesIO(cfg_bytes), overwrite=True)
+
+                        job_id = client.create_training_job(
+                            job_name=job_name,
+                            config_path=remote_cfg,
+                            project_path=project_path,
+                            experiment_name=config.get("mlflow", {}).get(
+                                "experiment_name", "slm-accelerator",
+                            ),
+                            accelerator_type=accelerator_type,
+                            accelerator_count=accelerator_count,
+                        )
+                        run_id = client.run_job(job_id)
+                        _record_launch(run_id, job_id, job_name)
+                        status.update(label="Job launched", state="complete")
+                        st.success(f"Run ID: `{run_id}` — config at `{remote_cfg}`")
+                    except Exception as e:
+                        status.update(label="Launch failed", state="error")
+                        st.error(f"Launch failed: {e}")
+
 
 with tab_monitor:
     section_title("Active Run")
