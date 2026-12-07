@@ -28,19 +28,54 @@ def test_family_detection(model_name, expected):
     assert detect_model_family(model_name) == expected
 
 
-def test_phi2_does_not_get_phi3_target_modules():
-    """phi-2 predates phi-3's fused projections.
+@pytest.mark.parametrize("family, config_cls, kwargs", [
+    ("phi-2", "PhiConfig", {}),
+    ("phi-3", "Phi3Config", {"num_key_value_heads": 2, "pad_token_id": 0}),
+    ("llama", "LlamaConfig", {"num_key_value_heads": 2}),
+    ("qwen", "Qwen2Config", {"num_key_value_heads": 2}),
+])
+def test_family_target_modules_exist_in_the_real_architecture(family, config_cls, kwargs):
+    """Checked against transformers' own modules, not a hand-copied list.
 
-    Mapping phi-2 onto the phi-3 entry meant PEFT could not resolve a single
-    target module, failing deep inside get_peft_model.
+    phi-2's entry used to name "Wqkv"/"out_proj" from the retired remote-code
+    model; native Phi has neither, so PEFT matched nothing.
     """
-    phi2 = get_model_family_config("microsoft/phi-2").lora_target_modules
-    phi3 = get_model_family_config("microsoft/Phi-3.5-mini").lora_target_modules
+    import transformers
+    from transformers import AutoModelForCausalLM
 
-    assert phi2 != phi3
-    assert "Wqkv" in phi2
-    assert "qkv_proj" not in phi2
-    assert "qkv_proj" in phi3
+    cfg = getattr(transformers, config_cls)(
+        hidden_size=32, intermediate_size=64, num_hidden_layers=1,
+        num_attention_heads=2, vocab_size=128, **kwargs,
+    )
+    leaves = {n.rsplit(".", 1)[-1] for n, _ in AutoModelForCausalLM.from_config(cfg).named_modules()}
+    targets = _FAMILY_CONFIGS[family].lora_target_modules
+    assert set(targets) <= leaves, set(targets) - leaves
+
+
+def test_model_type_identifies_a_snapshot(tmp_path):
+    from transformers import Qwen2Config
+
+    from src.model import adapters
+
+    adapters.checkpoint_model_type.cache_clear()
+    Qwen2Config().save_pretrained(tmp_path / "base_model")
+    assert detect_model_family(str(tmp_path / "base_model")) == "qwen"
+
+
+def test_a_family_guess_absent_from_the_model_falls_back_to_all_linear():
+    from transformers import AutoModelForCausalLM, GPT2Config
+
+    from src.config.schema import ModelConfig
+    from src.model.peft_utils import build_lora_config
+
+    model = AutoModelForCausalLM.from_config(GPT2Config(n_embd=32, n_layer=1, n_head=2, vocab_size=128))
+    # A name that looks like llama, on a model with GPT-2's c_attn/c_proj.
+    cfg = ModelConfig(model_name="acme/llama-ish", task_type="instruction_tuning")
+    assert build_lora_config(cfg, model=model).target_modules == "all-linear"
+
+    explicit = ModelConfig(model_name="acme/llama-ish", task_type="instruction_tuning",
+                           lora_target_modules=["c_attn"])
+    assert build_lora_config(explicit, model=model).target_modules == {"c_attn"}
 
 
 def test_more_specific_patterns_win():
@@ -55,9 +90,11 @@ def test_unknown_family_can_be_made_to_raise():
         detect_model_family("tiiuae/falcon-7b", strict=True)
 
 
-def test_unknown_family_falls_back_with_a_warning(capsys):
-    assert detect_model_family("tiiuae/falcon-7b") == "llama"
+def test_unknown_family_targets_all_linear_layers(capsys):
+    # It used to be handed llama's projections, which Falcon does not have.
+    assert detect_model_family("tiiuae/falcon-7b") == "generic"
     assert "unrecognised model family" in capsys.readouterr().out.lower()
+    assert get_model_family_config("tiiuae/falcon-7b").lora_target_modules == "all-linear"
 
 
 def test_every_family_declares_target_modules():
