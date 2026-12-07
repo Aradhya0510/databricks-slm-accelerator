@@ -1,0 +1,65 @@
+# Fine-tune straight from the Hugging Face Hub: an ungated model and a Hub
+# dataset, so nothing has to be uploaded first.  IMDB's label column is a
+# ClassLabel (neg/pos); those names become the served model's labels.
+model:
+  model_name: Qwen/Qwen2.5-0.5B
+  task_type: text_classification
+  trust_remote_code: false
+
+  quantization: none
+  use_peft: true
+  lora_r: 8
+  lora_alpha: 16
+  lora_dropout: 0.1
+  num_labels: 2
+
+  max_new_tokens: 1
+  temperature: 0.0
+
+data:
+  hub_dataset: stanfordnlp/imdb
+  hub_train_split: train
+  hub_val_split: test[:2000]
+  max_seq_length: 512
+  batch_size: 8
+  num_workers: 4
+  text_column: text
+  label_column: label
+
+training:
+  max_epochs: 1
+  learning_rate: 2e-4
+  weight_decay: 0.01
+  warmup_ratio: 0.1
+  lr_scheduler_type: cosine
+  gradient_accumulation_steps: 2
+  gradient_checkpointing: true
+  max_grad_norm: 1.0
+  precision: auto
+  early_stopping_patience: 0
+  monitor_metric: eval_accuracy
+  monitor_mode: max
+  checkpoint_dir: /tmp/checkpoints/qwen_imdb
+  volume_checkpoint_dir: /Volumes/<catalog>/<schema>/<volume>/checkpoints/qwen_imdb
+  save_top_k: 1
+  log_every_n_steps: 10
+
+mlflow:
+  experiment_name: /Users/<your.email@databricks.com>/slm_qwen_imdb
+  run_name: qwen_imdb_run1
+  log_model: true
+  tags:
+    framework: hf_trainer
+    model_family: qwen2.5
+    task: text_classification
+    source: huggingface_hub
+
+output:
+  results_dir: /Volumes/<catalog>/<schema>/<volume>/results/qwen_imdb
+
+serving:
+  registered_model_name: <catalog>.<schema>.qwen_imdb
+  endpoint_name: qwen-imdb-endpoint
+  workload_size: Small
+  workload_type: GPU_SMALL
+  scale_to_zero: true

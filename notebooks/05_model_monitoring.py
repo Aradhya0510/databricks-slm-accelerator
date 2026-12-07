@@ -8,7 +8,7 @@
 
 # COMMAND ----------
 
-# MAGIC %pip install -q pydantic pyyaml databricks-sdk -c ../requirements.txt
+# MAGIC %pip install -q pydantic pyyaml databricks-sdk==0.122.0 -c ../requirements_runtime.txt
 
 # COMMAND ----------
 

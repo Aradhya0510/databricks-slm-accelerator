@@ -1,133 +1,208 @@
-# Databricks Asset Bundle for the SLM accelerator, on serverless compute.
+# Declarative Automation Bundle for the SLM accelerator on Databricks AI Runtime.
 #
 # Deploy:   databricks bundle deploy --target dev
 # Run:      databricks bundle run slm_finetuning_pipeline --target dev
 #
-# The GPU stages (train, evaluate, register) run on AI Runtime, the serverless
-# GPU offering; deploying the endpoint and monitoring it run on serverless CPU.
-# Nothing here provisions a cluster.
+# Needs Databricks CLI 1.6.0 or newer (ai_runtime_task) and a workspace with
+# the AI Runtime preview enabled. There are no clusters: training, evaluation
+# and packaging run as ai_runtime_tasks on serverless GPUs; registration,
+# deployment and monitoring run on serverless CPU.
+#
+# The pipeline config is chosen in one place, jobs/air/pipeline.env, because an
+# ai_runtime_task cannot pass arguments to its command. The serverless tasks
+# read the same file, so every stage runs the same config; there is
+# deliberately no bundle variable for it. The config's output.results_dir must
+# be a UC Volume path: training writes the run manifest there, and that is how
+# the later stages find the model.
 
 bundle:
   name: databricks-slm-accelerator
 
 variables:
-  config_path:
-    description: Pipeline config, relative to the project root.
-    default: configs/sft_phi3_config.yaml
+  # The defaults below name *dev* resources, and only the prod target opts in
+  # to the production names. Every target must resolve to its own experiment,
+  # UC model and endpoint: when dev and prod shared them, running the dev
+  # pipeline moved prod's "champion" alias and redeployed prod's endpoint.
+  # Defaulting to dev means a target added without overrides never lands on prod.
+  experiment_name:
+    description: MLflow experiment the AI Runtime tasks log to, under the deploying user's home.
+    default: slm-accelerator-dev
+  accelerator_type:
+    description: AI Runtime accelerator for training (GPU_1xA10, GPU_1xH100, GPU_8xH100, GPU_8xB300).
+    default: GPU_1xA10
+  accelerator_count:
+    description: Total GPUs for training; a multiple of the per-node count, beyond which it goes multi-node.
+    default: 1
+  stage_accelerator_type:
+    description: >-
+      Single-GPU accelerator for evaluation and packaging. Both load the whole
+      fine-tuned model on one GPU, so it must fit there.
+    default: GPU_1xA10
   catalog:
     description: Unity Catalog catalog for the registered model.
     default: main
   schema:
     description: Unity Catalog schema for the registered model.
-    default: slm
+    default: slm_dev
   model_name:
     description: Registered model name (joined as catalog.schema.model_name).
     default: phi3_sft
   endpoint_name:
     description: Model Serving endpoint name.
-    default: phi3-sft-endpoint
-  accelerator:
-    description: >-
-      AI Runtime accelerator for the GPU stages. GPU_1xA10 and GPU_1xH100 train
-      in one process; GPU_8xH100 and GPU_8xB300 train one process per GPU.
-    default: GPU_1xA10
+    default: phi3-sft-endpoint-dev
   monitoring_pause_status:
     description: Whether the monitoring schedule is active (PAUSED|UNPAUSED).
     default: PAUSED
 
+# The code AI Runtime extracts to $CODE_SOURCE_PATH on every node.
+artifacts:
+  code:
+    type: tgz
+    path: .
+    include:
+      - src
+      - jobs
+      - configs
+    files:
+      - source: ./dist/code.tgz
+
 resources:
   jobs:
     slm_finetuning_pipeline:
-      name: SLM fine-tuning pipeline
+      name: "[${bundle.target}] SLM fine-tuning pipeline"
+      # The stages hand the model on through a run manifest in
+      # output.results_dir; overlapping runs of one pipeline would race on it.
       max_concurrent_runs: 1
-
-      # Job parameters reach every task as notebook widgets, so a single run
-      # can train a different config without redeploying the bundle.
-      parameters:
-        - name: config_path
-          default: ${var.config_path}
-        - name: model_name
-          default: ${var.catalog}.${var.schema}.${var.model_name}
-        - name: endpoint_name
-          default: ${var.endpoint_name}
-
-      environments:
-        - environment_key: ai_runtime
-          spec:
-            environment_version: "6"
 
       tasks:
         - task_key: train
-          notebook_task:
-            notebook_path: ./jobs/train.py
-          environment_key: ai_runtime
-          compute:
-            hardware_accelerator: ${var.accelerator}
-          # AI Runtime notebook jobs are capped at two days; long fine-tunes
-          # should checkpoint to a volume (training.volume_checkpoint_dir).
+          environment_key: gpu
+          # AI Runtime caps a task at two days; long fine-tunes should set
+          # training.volume_checkpoint_dir and resume_from_checkpoint: latest.
           timeout_seconds: 172800
+          ai_runtime_task:
+            experiment: ${var.experiment_name}
+            mlflow_run: ${bundle.target}-train
+            code_source_path: ./dist/code.tgz
+            deployments:
+              - name: train
+                command_path: ./jobs/air/train.sh
+                compute:
+                  accelerator_type: ${var.accelerator_type}
+                  accelerator_count: ${var.accelerator_count}
 
-        # Each GPU task provisions its own node, so the model is handed on as
-        # an MLflow run id rather than a local path.
         - task_key: evaluate
           depends_on:
             - task_key: train
-          notebook_task:
-            notebook_path: ./jobs/evaluate.py
-            base_parameters:
-              run_id: "{{tasks.train.values.run_id}}"
-          environment_key: ai_runtime
-          compute:
-            hardware_accelerator: ${var.accelerator}
+          environment_key: gpu
           timeout_seconds: 7200
+          ai_runtime_task:
+            experiment: ${var.experiment_name}
+            mlflow_run: ${bundle.target}-evaluate
+            code_source_path: ./dist/code.tgz
+            deployments:
+              - name: evaluate
+                command_path: ./jobs/air/evaluate.sh
+                compute:
+                  accelerator_type: ${var.stage_accelerator_type}
+                  accelerator_count: 1
 
-        - task_key: register
+        # Packaging loads the model -- a merged QLoRA model stays 4-bit, which
+        # needs CUDA -- and logs the serving PyFunc into the training run. It
+        # registers nothing: an ai_runtime_task cannot be given the target's
+        # UC model name, so the serverless task below registers.
+        - task_key: package
           depends_on:
             - task_key: evaluate
-          notebook_task:
-            notebook_path: ./jobs/register.py
-            base_parameters:
-              run_id: "{{tasks.train.values.run_id}}"
-          environment_key: ai_runtime
-          compute:
-            hardware_accelerator: ${var.accelerator}
+          environment_key: gpu
           timeout_seconds: 7200
+          ai_runtime_task:
+            experiment: ${var.experiment_name}
+            mlflow_run: ${bundle.target}-package
+            code_source_path: ./dist/code.tgz
+            deployments:
+              - name: package
+                command_path: ./jobs/air/package.sh
+                compute:
+                  accelerator_type: ${var.stage_accelerator_type}
+                  accelerator_count: 1
 
-        # Serverless CPU: waiting for an endpoint to warm up needs no GPU.
-        - task_key: deploy
+        # Registering is registry calls only and waiting for an endpoint to
+        # warm up needs no GPU, so this runs on serverless CPU.
+        - task_key: register_and_deploy
           depends_on:
-            - task_key: register
-          notebook_task:
-            notebook_path: ./jobs/deploy.py
-            base_parameters:
-              model_version: "{{tasks.register.values.model_version}}"
+            - task_key: package
+          environment_key: serving
           timeout_seconds: 4200
+          spark_python_task:
+            python_file: jobs/deploy.py
+            parameters:
+              - "--model_name"
+              - "${var.catalog}.${var.schema}.${var.model_name}"
+              - "--endpoint_name"
+              - "${var.endpoint_name}"
+              # The manifest lives in the config's output.results_dir, which
+              # every target shares unless their configs differ. Deploy refuses
+              # a manifest written by another target's training run rather
+              # than deploying that run's model. Must match train's mlflow_run.
+              - "--expected_run_name"
+              - "${bundle.target}-train"
+
+      environments:
+        - environment_key: gpu
+          spec:
+            base_environment: databricks_ai_v6
+            # Must match requirements_runtime.txt.
+            dependencies:
+              - trl>=1.17
+              - peft>=0.21
+              - bitsandbytes>=0.50
+              - datasets>=5.2
+              - sentencepiece>=0.2
+              - rouge-score>=0.1.2
+              - pyarrow<25
+        - environment_key: serving
+          spec:
+            environment_version: "4"
+            dependencies:
+              - mlflow>=3.7
+              # databricks-sdk 0.122 requires a name on EndpointCoreConfigInput
+              # and serialises workload_type through its enum; deployment.py is
+              # written against it.
+              - databricks-sdk==0.122.0
+              - pydantic>=2.0
+              - pyyaml>=6.0
 
     slm_endpoint_monitoring:
-      name: SLM endpoint monitoring
+      name: "[${bundle.target}] SLM endpoint monitoring"
 
+      # Monitoring only queries system tables and the serving API.
       schedule:
         quartz_cron_expression: "0 0 * * * ?"
         timezone_id: UTC
         pause_status: ${var.monitoring_pause_status}
 
-      parameters:
-        - name: config_path
-          default: ${var.config_path}
-        - name: endpoint_name
-          default: ${var.endpoint_name}
-
       tasks:
         - task_key: monitor
-          notebook_task:
-            notebook_path: ./jobs/monitor.py
-            base_parameters:
-              # A breach fails the run, so the job's failure notification is
-              # the alert.
-              fail_on_breach: "true"
+          environment_key: monitoring
+          spark_python_task:
+            python_file: jobs/monitor.py
+            parameters:
+              - "--endpoint_name"
+              - "${var.endpoint_name}"
+              # Exit non-zero on a threshold breach so the job's failure
+              # notification is the alert.
+              - "--fail_on_breach"
 
-# Development mode prefixes job names with "[dev <user>]" on its own; the other
-# targets say which environment they are explicitly.
+      environments:
+        - environment_key: monitoring
+          spec:
+            environment_version: "4"
+            dependencies:
+              - databricks-sdk==0.122.0
+              - pydantic>=2.0
+              - pyyaml>=6.0
+
 targets:
   dev:
     mode: development
@@ -137,15 +212,16 @@ targets:
 
   staging:
     mode: production
-    presets:
-      name_prefix: "[staging] "
     variables:
       monitoring_pause_status: UNPAUSED
+      experiment_name: slm-accelerator-staging
       schema: slm_staging
+      endpoint_name: phi3-sft-endpoint-staging
 
   prod:
     mode: production
-    presets:
-      name_prefix: "[prod] "
     variables:
       monitoring_pause_status: UNPAUSED
+      experiment_name: slm-accelerator
+      schema: slm
+      endpoint_name: phi3-sft-endpoint

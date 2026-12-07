@@ -53,6 +53,10 @@ class ModelConfig(BaseModel):
 
     # Classification-specific
     num_labels: int = 2
+    # Human-readable names for label ids 0..num_labels-1.  They are written to
+    # the model config as id2label, which is what lets the served classifier
+    # answer "positive" rather than "LABEL_1".
+    label_names: Optional[List[str]] = None
 
     @field_validator("quantization")
     @classmethod
@@ -70,6 +74,15 @@ class ModelConfig(BaseModel):
             raise ValueError(f"task_type must be one of {allowed}, got '{v}'")
         return v
 
+    @model_validator(mode="after")
+    def _check_label_names(self) -> "ModelConfig":
+        if self.label_names is not None and len(self.label_names) != self.num_labels:
+            raise ValueError(
+                f"label_names has {len(self.label_names)} entries but num_labels "
+                f"is {self.num_labels}; they must match. label_names={self.label_names}"
+            )
+        return self
+
 
 # ---------------------------------------------------------------------------
 # Data config
@@ -78,7 +91,7 @@ class ModelConfig(BaseModel):
 class DataConfig(BaseModel):
     model_config = {"extra": "allow", "protected_namespaces": ()}
 
-    # Either a path or a table must be supplied; validated below.
+    # Exactly one training source: a path, a UC table or a Hub dataset.
     train_data_path: Optional[str] = None
     val_data_path: Optional[str] = None
     test_data_path: Optional[str] = None
@@ -87,6 +100,15 @@ class DataConfig(BaseModel):
     # a file, so training data can keep its lineage and governance.
     train_table: Optional[str] = None
     val_table: Optional[str] = None
+
+    # A Hugging Face Hub dataset ("org/name"), as a third kind of source.
+    # Gated datasets need hub.token_secret.  Without hub_val_split, validation
+    # is split off the training split by val_split_ratio.
+    hub_dataset: Optional[str] = None
+    hub_dataset_config: Optional[str] = None
+    hub_train_split: str = "train"
+    hub_val_split: Optional[str] = None
+    hub_revision: Optional[str] = None
 
     data_format: str = "alpaca"  # alpaca, sharegpt, preference, csv
     max_seq_length: int = 2048
@@ -123,12 +145,24 @@ class DataConfig(BaseModel):
         return v
 
     @model_validator(mode="after")
-    def _require_a_training_source(self) -> "DataConfig":
-        if not self.train_data_path and not self.train_table:
+    def _require_one_training_source(self) -> "DataConfig":
+        sources = [
+            name for name, value in (
+                ("data.train_data_path", self.train_data_path),
+                ("data.train_table", self.train_table),
+                ("data.hub_dataset", self.hub_dataset),
+            ) if value
+        ]
+        if not sources:
             raise ValueError(
-                "No training data configured: set either data.train_data_path "
-                "(a file or directory) or data.train_table (a Unity Catalog "
-                "catalog.schema.table reference)."
+                "No training data configured: set one of data.train_data_path "
+                "(a file or directory), data.train_table (a Unity Catalog "
+                "catalog.schema.table) or data.hub_dataset (a Hugging Face Hub "
+                "dataset, org/name)."
+            )
+        if len(sources) > 1:
+            raise ValueError(
+                f"Set only one training source; got {', '.join(sources)}."
             )
         return self
 
@@ -171,6 +205,14 @@ class TrainingConfig(BaseModel):
     monitor_mode: str = "min"
     checkpoint_dir: str = "/tmp/checkpoints"
     volume_checkpoint_dir: Optional[str] = None
+
+    # ``"latest"`` resumes from the newest complete checkpoint in
+    # ``volume_checkpoint_dir`` and starts fresh when there is none, so the
+    # first attempt of an AI Runtime task trains normally and its retries pick
+    # up where it stopped.  Any other value is a checkpoint path.  Use a fresh
+    # ``volume_checkpoint_dir`` per training run, or "latest" will resume
+    # someone else's.
+    resume_from_checkpoint: Optional[str] = None
     save_top_k: int = 3
     log_every_n_steps: int = 10
 
@@ -187,6 +229,16 @@ class TrainingConfig(BaseModel):
 
     # Distributed
     use_gpu: bool = True
+
+    @model_validator(mode="after")
+    def _check_resume_source(self) -> "TrainingConfig":
+        if self.resume_from_checkpoint == "latest" and not self.volume_checkpoint_dir:
+            raise ValueError(
+                "resume_from_checkpoint: latest needs volume_checkpoint_dir — "
+                "local checkpoints do not survive the AI Runtime node, so there "
+                "is nothing to resume from."
+            )
+        return self
 
     @field_validator("precision")
     @classmethod
@@ -304,6 +356,37 @@ class MonitoringConfig(BaseModel):
 # Top-level pipeline config
 # ---------------------------------------------------------------------------
 
+class HubConfig(BaseModel):
+    """Hugging Face Hub access.  See src/utils/hub.py."""
+
+    model_config = {"extra": "allow", "protected_namespaces": ()}
+
+    # A Databricks secret holding a Hugging Face token, as "scope/key".  Needed
+    # for gated models (Llama, Gemma, Mistral, ...), private repos and pushing.
+    token_secret: Optional[str] = None
+
+    # Publish the trained model to this Hub repo ("org/name") after training.
+    push_to_hub: Optional[str] = None
+    push_private: bool = True
+
+    @field_validator("token_secret")
+    @classmethod
+    def _validate_secret_ref(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
+        scope, sep, key = v.partition("/")
+        if not sep or not scope or not key or "/" in key:
+            raise ValueError(f"hub.token_secret must be 'scope/key', got {v!r}")
+        return v
+
+    @field_validator("push_to_hub")
+    @classmethod
+    def _validate_repo_id(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None and v.count("/") != 1:
+            raise ValueError(f"hub.push_to_hub must be a Hub repo id 'org/name', got {v!r}")
+        return v
+
+
 class PipelineConfig(BaseModel):
     model_config = {"extra": "allow", "protected_namespaces": ()}
 
@@ -314,6 +397,7 @@ class PipelineConfig(BaseModel):
     output: OutputConfig = OutputConfig()
     serving: ServingConfig = ServingConfig()
     monitoring: MonitoringConfig = MonitoringConfig()
+    hub: HubConfig = HubConfig()
 
     @classmethod
     def from_yaml(cls, path: Union[str, Path]) -> "PipelineConfig":

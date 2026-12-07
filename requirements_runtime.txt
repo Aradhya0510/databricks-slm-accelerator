@@ -1,0 +1,24 @@
+# Packages the pipeline needs on top of the Databricks AI environment
+# (databricks_ai_v6) on AI Runtime.
+#
+# That environment already provides torch, transformers 5.x, huggingface_hub,
+# accelerate, MLflow, pydantic, PyYAML, pandas and numpy -- do not pin them
+# here; overriding the environment's CUDA-matched torch build breaks it.
+#
+# Floors, not pins: the environment decides the versions it can, and these are
+# the oldest releases the pipeline is tested against (requirements.txt holds
+# the exact set CI runs).  trl, peft and transformers move together; if trl's
+# floor needs a newer transformers than the environment ships, pip upgrades
+# transformers, which is pure Python and safe to replace.
+#
+# Keep this list identical to the `dependencies` of the GPU environment in
+# databricks.yml and in air/*.yaml (tests/test_air_runtime.py enforces it).
+# In a notebook: %pip install -r requirements_runtime.txt
+
+trl>=1.17
+peft>=0.21
+bitsandbytes>=0.50
+datasets>=5.2
+sentencepiece>=0.2
+rouge-score>=0.1.2
+pyarrow<25

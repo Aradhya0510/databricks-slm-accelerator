@@ -1,50 +1,62 @@
-# Databricks notebook source
-# MAGIC %md
-# MAGIC # Evaluate
-# MAGIC
-# MAGIC Job task: measure perplexity, generation quality and throughput of the
-# MAGIC model a training run logged, and record the metrics on that run. Runs on
-# MAGIC AI Runtime (serverless GPU).
-# MAGIC
-# MAGIC **Parameters:** `config_path`, `run_id` (from the train task),
-# MAGIC `eval_type` (`all`, `perplexity`, `generation` or `benchmark`).
+"""Evaluate a trained model: perplexity, generation quality and latency.
 
-# COMMAND ----------
+Usage:
+    python jobs/evaluate.py                       # the last run, from the manifest
+    python jobs/evaluate.py --run_id <mlflow-run>
+    python jobs/evaluate.py --config_path configs/sft_phi3_config.yaml --eval_type perplexity
 
-# MAGIC %pip install -q -r ../requirements.txt
+The results are logged as metrics on the training run.
+"""
 
-# COMMAND ----------
+from __future__ import annotations
 
-dbutils.library.restartPython()
-
-# COMMAND ----------
-
-import json
+import argparse
 import os
 import sys
+from pathlib import Path
 
-sys.path.insert(0, os.path.abspath(".."))
+# Support running this file straight from a checkout (the AI Runtime code
+# snapshot at $CODE_SOURCE_PATH, a serverless Python task, `python jobs/...`).
+# Only the project root goes on the path -- adding src/ too would make both
+# `import config` and `import src.config` resolve, to two module objects.
+try:
+    _this_file = Path(__file__).resolve()
+except NameError:  # Databricks spark_python_task exec() context
+    _this_file = Path(sys.argv[0]).resolve() if sys.argv else Path(os.getcwd())
 
-from src import pipeline
+_PROJECT_ROOT = _this_file.parent.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
 
-dbutils.widgets.text("config_path", "configs/sft_phi3_config.yaml")
-dbutils.widgets.text("run_id", "")
-dbutils.widgets.dropdown("eval_type", "all", ["all", "perplexity", "generation", "benchmark"])
 
-run_id = dbutils.widgets.get("run_id")
-if not run_id:
-    raise ValueError("run_id is required: the MLflow run of the model to evaluate.")
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Evaluate a fine-tuned SLM")
+    parser.add_argument("--config_path", type=str, default=None,
+                        help="Pipeline config (default: the one chosen in jobs/air/pipeline.env)")
+    parser.add_argument("--run_id", type=str, default=None,
+                        help="Training run to evaluate (default: the run manifest's)")
+    parser.add_argument("--eval_type", type=str, default="all",
+                        choices=["perplexity", "generation", "benchmark", "all"])
+    parser.add_argument("--expected_run_name", type=str, default=None,
+                        help="Refuse a run manifest written by any other training run")
+    args = parser.parse_args()
 
-evaluation = pipeline.evaluate(
-    dbutils.widgets.get("config_path"),
-    run_id=run_id,
-    eval_type=dbutils.widgets.get("eval_type"),
-)
+    from src import pipeline
 
-for key, value in sorted(evaluation["metrics"].items()):
-    print(f"  {key}: {value:.4f}")
-for sample in evaluation["results"].get("generation", {}).get("generations", [])[:3]:
-    print(f"\nPrompt: {sample['prompt'][:80]}...")
-    print(f"Response: {sample['response'][:200]}...")
+    result = pipeline.evaluate(
+        args.config_path,
+        run_id=args.run_id,
+        eval_type=args.eval_type,
+        expected_run_name=args.expected_run_name,
+    )
+    for k, v in sorted(result["metrics"].items()):
+        print(f"  {k}: {v:.4f}" if isinstance(v, float) else f"  {k}: {v}")
+    return 0
 
-dbutils.notebook.exit(json.dumps(evaluation["metrics"]))
+
+if __name__ == "__main__":
+    # Exit only on failure. A bare sys.exit(0) is reported as a failed task
+    # when this file is exec'd as a Databricks Python task.
+    _status = main()
+    if _status:
+        sys.exit(_status)

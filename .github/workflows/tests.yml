@@ -31,7 +31,7 @@ jobs:
           # suite needs no GPU. requirements.txt then sees torch as satisfied.
           pip install "torch==$(grep -oP '^torch==\K.*' requirements.txt)" \
             --index-url https://download.pytorch.org/whl/cpu
-          # The same pinned set every notebook installs on AI Runtime.
+          # The pinned lock: the stack AI Runtime runs, resolved on an A10 node.
           pip install -r requirements.txt
           pip install -e ".[dev]"
 

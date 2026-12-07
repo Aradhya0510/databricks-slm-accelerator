@@ -9,7 +9,7 @@
 
 # COMMAND ----------
 
-# MAGIC %pip install -q datasets pyyaml -c ../requirements.txt
+# MAGIC %pip install -q datasets pyyaml -c ../requirements_runtime.txt
 
 # COMMAND ----------
 

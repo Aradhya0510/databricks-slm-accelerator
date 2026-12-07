@@ -7,10 +7,9 @@ tokenizer can process.  HuggingFace ``datasets`` handles the actual I/O.
 from __future__ import annotations
 
 import json
-from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
-from datasets import Dataset, load_dataset
+from datasets import Dataset
 from transformers import PreTrainedTokenizer
 
 from ...config.schema import DataConfig
@@ -21,77 +20,14 @@ from ...config.schema import DataConfig
 # ---------------------------------------------------------------------------
 
 def load_dataset_from_config(data_cfg: DataConfig, split: str = "train") -> Dataset:
-    """Load a HuggingFace Dataset from the configured source.
+    """Load a split from the configured file, UC table or Hub dataset.
 
-    A Unity Catalog table takes precedence over a file path.  On Databricks
-    training data most naturally lives in a governed table, and requiring an
-    export to JSONL first threw away the lineage that makes the platform
-    worth using.
+    Kept as the instruction-tuning entry point; the loading itself is shared
+    by every task (src/utils/data_sources.py).
     """
-    table = data_cfg.train_table if split == "train" else data_cfg.val_table
-    if table:
-        return load_dataset_from_table(table)
+    from ...utils.data_sources import load_split
 
-    path = data_cfg.train_data_path if split == "train" else data_cfg.val_data_path
-    if path is None:
-        raise ValueError(
-            f"No data source configured for split '{split}': set "
-            f"{'train' if split == 'train' else 'val'}_data_path or "
-            f"{'train' if split == 'train' else 'val'}_table."
-        )
-
-    p = Path(path)
-
-    if p.suffix == ".jsonl" or p.suffix == ".json":
-        return load_dataset("json", data_files=str(p), split="train")
-    elif p.suffix == ".csv":
-        return load_dataset("csv", data_files=str(p), split="train")
-    elif p.suffix in (".parquet", ".pq"):
-        return load_dataset("parquet", data_files=str(p), split="train")
-    elif p.is_dir():
-        json_files = list(p.glob("*.jsonl")) + list(p.glob("*.json"))
-        csv_files = list(p.glob("*.csv"))
-        parquet_files = list(p.glob("*.parquet")) + list(p.glob("*.pq"))
-
-        if json_files:
-            return load_dataset("json", data_files=[str(f) for f in json_files], split="train")
-        elif csv_files:
-            return load_dataset("csv", data_files=[str(f) for f in csv_files], split="train")
-        elif parquet_files:
-            return load_dataset("parquet", data_files=[str(f) for f in parquet_files], split="train")
-
-    try:
-        return load_dataset(str(p), split="train")
-    except Exception:
-        pass
-
-    raise ValueError(
-        f"Cannot load dataset from '{path}'. "
-        "Supported: .jsonl, .json, .csv, .parquet files, or directories containing them."
-    )
-
-
-def load_dataset_from_table(table: str) -> Dataset:
-    """Read a Unity Catalog table into a HuggingFace Dataset.
-
-    AI Runtime has no local Spark; the table is read over Spark Connect
-    through Databricks Connect, which the GPU environment ships with.
-    """
-    try:
-        from databricks.connect import DatabricksSession
-    except ImportError as exc:
-        raise RuntimeError(
-            f"Reading '{table}' needs Databricks Connect, which is not "
-            f"available here. Use a file path instead when running off Databricks."
-        ) from exc
-
-    spark = DatabricksSession.builder.getOrCreate()
-    pdf = spark.read.table(table).toPandas()
-
-    if pdf.empty:
-        raise ValueError(f"Table '{table}' is empty.")
-
-    return Dataset.from_pandas(pdf, preserve_index=False)
+    return load_split(data_cfg, split)
 
 
 # ---------------------------------------------------------------------------

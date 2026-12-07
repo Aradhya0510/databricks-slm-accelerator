@@ -6,7 +6,8 @@ import json
 import os
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, List, Optional
 
 import mlflow
 from mlflow.models import infer_signature
@@ -28,18 +29,29 @@ def _set_uc_registry() -> None:
         print(f"Note: could not set the Unity Catalog registry URI ({exc}).")
 
 
-def _use_run_experiment(run_id: str) -> None:
-    """Log the PyFunc into the same experiment as the training run.
+@contextmanager
+def _training_run(run_id: str) -> Iterator[None]:
+    """Make *run_id* the active run while the PyFunc is logged.
 
-    ``mlflow.pyfunc.log_model`` creates a logged model, which needs an
-    experiment id.  A notebook has a default one; a job's Python entry point
-    does not, and the API rejects the call with a missing-field error.
+    A LoggedModel records the run that is active when it is logged, and the
+    registered Unity Catalog version takes its lineage from that.  Logged
+    outside the training run, the served model had no link back to the run
+    that trained it.
+
+    It also supplies the experiment ``log_model`` requires: a notebook has a
+    default one, but a job's Python entry point does not, and the API rejects
+    the call with a missing-field error.  MLflow refuses to resume a run while
+    a different experiment is active, so the run's own experiment is adopted
+    first.
     """
-    try:
-        experiment_id = mlflow.MlflowClient().get_run(run_id).info.experiment_id
-        mlflow.set_experiment(experiment_id=experiment_id)
-    except Exception as exc:  # noqa: BLE001 - keep an explicit experiment optional
-        print(f"Note: could not adopt the run's experiment ({exc}).")
+    active = mlflow.active_run()
+    if active is not None and active.info.run_id == run_id:
+        yield
+        return
+    experiment_id = mlflow.MlflowClient().get_run(run_id).info.experiment_id
+    mlflow.set_experiment(experiment_id=experiment_id)
+    with mlflow.start_run(run_id=run_id, nested=active is not None):
+        yield
 
 
 def _quantization_method(model_dir: str) -> Optional[str]:
@@ -58,7 +70,7 @@ def _pip_requirements(model_dir: str) -> List[str]:
     """The packages a serving container needs to load *model_dir*.
 
     Read off the artifact rather than fixed, because the validation step below
-    runs on the training cluster, where every dependency is already present.
+    runs on the training node, where every dependency is already present.
     A hardcoded list can therefore pass validation and still fail to load in
     serving, which is exactly what a missing entry here looks like.
     """
@@ -81,36 +93,35 @@ def _pip_requirements(model_dir: str) -> List[str]:
     return requirements
 
 
-def register_model(
+def log_serving_model(
     run_id: str,
-    registered_model_name: str,
     *,
     task_type: str = "instruction_tuning",
     model_uri: Optional[str] = None,
-    aliases: Optional[List[str]] = None,
-    tags: Optional[Dict[str, str]] = None,
     validate: bool = True,
-    test_prompt: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Log a PyFunc model to MLflow and register it to Unity Catalog.
+    test_input: Optional[str] = None,
+) -> str:
+    """Package a training run's model as a serving PyFunc, logged into that run.
+
+    This is the half of registration that needs the model in memory -- and so,
+    for a merged QLoRA model whose weights stay 4-bit, a GPU.  It touches no
+    model registry, which is what lets the bundle run it as a GPU task that
+    cannot be told which Unity Catalog model to register into, and leave
+    registration to a serverless task that can.
 
     Args:
-        run_id: MLflow run ID whose model artifacts to wrap.
-        registered_model_name: Three-level UC name (catalog.schema.model).
+        run_id: MLflow run whose model artifacts to wrap.
         task_type: Selects the PyFunc wrapper class.
-        model_uri: Direct model URI from log_model.
-        aliases: Aliases for the new version (e.g. ["champion"]). "latest" is
-            reserved by the registry and cannot be used.
-        tags: Tags to attach to the model version.
-        validate: If True, run a local prediction test before registering.
-        test_prompt: Optional prompt for validation.
+        model_uri: Direct artifact URI, when not the run's own.
+        validate: Load the logged PyFunc and run *test_input* through it.
+        test_input: A prompt (or, for classification, a text) to validate with.
+
+    Returns:
+        The logged PyFunc's model URI.
+
+    Raises:
+        RuntimeError: Validation ran and the PyFunc did not answer successfully.
     """
-    aliases = aliases or ["champion"]
-    tags = tags or {}
-
-    _set_uc_registry()
-    _use_run_experiment(run_id)
-
     # Resolve the artifacts. This handles both formats the training run may
     # have written: a merged model, or a PEFT adapter plus its recorded base
     # model. Calling AutoModelForCausalLM.from_pretrained on an adapter
@@ -133,9 +144,13 @@ def register_model(
     # training run produced.
     save_standalone_model(model, tokenizer, model_dir)
 
-    # Build signature
+    # Free the GPU before validation loads the PyFunc's own copy.
+    del model
+    _release_gpu_memory()
+
     import pandas as pd
 
+    field = "text" if task_type == "text_classification" else "prompt"
     if task_type == "text_classification":
         input_example = pd.DataFrame([{"text": "Sample text for classification"}])
         output_example = [{"label": 0, "label_name": "class_0",
@@ -146,7 +161,6 @@ def register_model(
 
     signature = infer_signature(input_example, output_example)
 
-    # Select PyFunc wrapper
     if task_type == "text_classification":
         from .pyfunc import TextClassificationPyFuncModel
         pyfunc_model = TextClassificationPyFuncModel()
@@ -159,32 +173,64 @@ def register_model(
     pip_requirements = _pip_requirements(model_dir)
     print(f"Serving requirements: {pip_requirements}")
 
-    model_info = mlflow.pyfunc.log_model(
-        name=artifact_name,
-        python_model=pyfunc_model,
-        artifacts={"model_dir": model_dir},
-        # The wrapper is logged as a pickled instance, so loading it imports
-        # the module it was defined in. Without the package alongside it,
-        # serving fails on `No module named 'src'` -- but only in the
-        # container, never during the validation below, which runs where the
-        # source tree is already importable.
-        code_paths=[str(Path(__file__).resolve().parents[1])],
-        pip_requirements=pip_requirements,
-        signature=signature,
-        input_example=input_example,
-    )
+    with _training_run(run_id):
+        model_info = mlflow.pyfunc.log_model(
+            name=artifact_name,
+            python_model=pyfunc_model,
+            artifacts={"model_dir": model_dir},
+            # The wrapper is logged as a pickled instance, so loading it imports
+            # the module it was defined in. Without the package alongside it,
+            # serving fails on `No module named 'src'` -- but only in the
+            # container, never during the validation below, which runs where the
+            # source tree is already importable.
+            code_paths=[str(Path(__file__).resolve().parents[1])],
+            pip_requirements=pip_requirements,
+            signature=signature,
+            input_example=input_example,
+        )
 
     pyfunc_model_uri = model_info.model_uri
 
-    # Validate
-    if validate and test_prompt:
-        print("Validating model with test prompt...")
-        test_input = pd.DataFrame([{"prompt": test_prompt}])
+    if validate and test_input:
+        print("Validating the logged PyFunc...")
         loaded = mlflow.pyfunc.load_model(pyfunc_model_uri)
-        result = loaded.predict(test_input)
-        print(f"Validation result: {result[0].get('status', 'unknown')}")
+        result = loaded.predict(pd.DataFrame([{field: test_input}]))
+        status = result[0].get("status", "unknown")
+        print(f"Validation result: {status}")
+        # Used to print and carry on, so a model that could not answer was
+        # registered and deployed anyway.
+        if status != "success":
+            raise RuntimeError(
+                f"The logged PyFunc failed validation: {result[0].get('error', result[0])}"
+            )
 
-    # Register to Unity Catalog
+    return pyfunc_model_uri
+
+
+def register_logged_model(
+    pyfunc_model_uri: str,
+    registered_model_name: str,
+    *,
+    aliases: Optional[List[str]] = None,
+    tags: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Register an already-logged serving PyFunc to Unity Catalog.
+
+    Pure registry calls: no model is loaded, so this runs on serverless CPU,
+    in the task that is given the target's UC model name.
+
+    Args:
+        pyfunc_model_uri: URI returned by :func:`log_serving_model`.
+        registered_model_name: Three-level UC name (catalog.schema.model).
+        aliases: Aliases for the new version (e.g. ["champion"]). "latest" is
+            reserved by the registry and cannot be used.
+        tags: Tags to attach to the model version.
+    """
+    aliases = aliases or ["champion"]
+    tags = tags or {}
+
+    _set_uc_registry()
+
     mv = mlflow.register_model(pyfunc_model_uri, registered_model_name)
     version = mv.version
 
@@ -200,3 +246,46 @@ def register_model(
         "model_version": version,
         "registered_model_name": registered_model_name,
     }
+
+
+def register_model(
+    run_id: str,
+    registered_model_name: str,
+    *,
+    task_type: str = "instruction_tuning",
+    model_uri: Optional[str] = None,
+    aliases: Optional[List[str]] = None,
+    tags: Optional[Dict[str, str]] = None,
+    validate: bool = True,
+    test_prompt: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Package a training run's model and register it to Unity Catalog, in one go.
+
+    :func:`log_serving_model` followed by :func:`register_logged_model`, for
+    notebooks and manual use where one process can do both.  The bundle runs
+    them as separate tasks, so packaging gets a GPU and registration gets the
+    target's model name.
+    """
+    pyfunc_model_uri = log_serving_model(
+        run_id,
+        task_type=task_type,
+        model_uri=model_uri,
+        validate=validate,
+        test_input=test_prompt,
+    )
+    return register_logged_model(
+        pyfunc_model_uri, registered_model_name, aliases=aliases, tags=tags,
+    )
+
+
+def _release_gpu_memory() -> None:
+    import gc
+
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except ImportError:
+        pass
