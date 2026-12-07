@@ -387,3 +387,7 @@ HF_HUB_OFFLINE=1 pytest
 ```
 
 The suite is offline and CPU-only by design. Models are built from configs in code, Hub datasets are built in memory, and the Databricks SDK and Hub clients are stubbed. It covers the end-to-end pipeline (train → evaluate → package → register → deploy against a local MLflow store), the manifest guards, the bundle definition and the Hub integration.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
