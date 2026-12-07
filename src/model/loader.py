@@ -20,7 +20,7 @@ from transformers import (
 
 from ..config.schema import ModelConfig
 from ..utils.environment import (
-    is_distributed_launch,
+    is_distributed_worker,
     local_rank,
     resolve_attn_implementation,
 )
@@ -66,7 +66,7 @@ def _resolve_device_map(model_cfg: ModelConfig, quantized: bool):
     if not torch.cuda.is_available():
         return None
 
-    if is_distributed_launch():
+    if is_distributed_worker():
         # One full replica per rank, pinned to that rank's GPU.
         return {"": local_rank()}
 

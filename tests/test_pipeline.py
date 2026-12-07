@@ -92,6 +92,7 @@ def test_monitor_reports_a_breach_without_failing_when_asked(minimal_config, fak
 def engine(minimal_config, monkeypatch):
     monkeypatch.delenv("WORLD_SIZE", raising=False)
     monkeypatch.delenv("RANK", raising=False)
+    monkeypatch.delenv("LOCAL_RANK", raising=False)
 
     eng = TrainingEngine(pipeline.load_pipeline_config(minimal_config))
     calls = []
@@ -118,10 +119,31 @@ def test_a_multi_gpu_node_fans_out_one_process_per_gpu(engine, monkeypatch):
 
 def test_a_launched_worker_never_fans_out_again(engine, monkeypatch):
     monkeypatch.setattr(engine_module, "get_gpu_count", lambda: 8)
-    monkeypatch.setenv("WORLD_SIZE", "8")
-    monkeypatch.setenv("RANK", "3")
+    monkeypatch.setenv("LOCAL_RANK", "3")
     engine.train()
     assert engine.calls == ["single"]
+
+
+def test_node_level_world_size_still_fans_out(engine, monkeypatch):
+    """AI Runtime sets WORLD_SIZE per node before any launcher runs.
+
+    The old check read that as "already a worker" and trained one process on
+    an eight-GPU node.
+    """
+    monkeypatch.setattr(engine_module, "get_gpu_count", lambda: 8)
+    monkeypatch.setenv("WORLD_SIZE", "16")
+    monkeypatch.setenv("RANK", "0")
+    engine.train()
+    assert engine.calls == ["distributed:8"]
+
+
+def test_forcing_one_gpu_on_a_multi_gpu_node_pins_it(engine, monkeypatch):
+    monkeypatch.setattr(engine_module, "get_gpu_count", lambda: 8)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7")
+    engine.train(num_gpus=1)
+    assert engine.calls == ["single"]
+    import os
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == "0"
 
 
 def test_train_stage_refuses_a_run_without_an_id(minimal_config, monkeypatch):

@@ -184,6 +184,14 @@ class TrainingConfig(BaseModel):
     monitor_mode: str = "min"
     checkpoint_dir: str = "/tmp/checkpoints"
     volume_checkpoint_dir: Optional[str] = None
+
+    # ``"latest"`` resumes from the newest complete checkpoint in
+    # ``volume_checkpoint_dir`` and starts fresh when there is none, so the
+    # first attempt of an AI Runtime task trains normally and its retries pick
+    # up where it stopped.  Any other value is a checkpoint path.  Use a fresh
+    # ``volume_checkpoint_dir`` per training run, or "latest" will resume
+    # someone else's.
+    resume_from_checkpoint: Optional[str] = None
     save_top_k: int = 3
     log_every_n_steps: int = 10
 
@@ -200,6 +208,16 @@ class TrainingConfig(BaseModel):
 
     # Distributed
     use_gpu: bool = True
+
+    @model_validator(mode="after")
+    def _check_resume_source(self) -> "TrainingConfig":
+        if self.resume_from_checkpoint == "latest" and not self.volume_checkpoint_dir:
+            raise ValueError(
+                "resume_from_checkpoint: latest needs volume_checkpoint_dir — "
+                "local checkpoints do not survive the AI Runtime node, so there "
+                "is nothing to resume from."
+            )
+        return self
 
     @field_validator("precision")
     @classmethod

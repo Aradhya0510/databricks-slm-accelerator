@@ -26,13 +26,36 @@ def local_rank() -> int:
     return int(os.environ.get("LOCAL_RANK", "0"))
 
 
-def is_distributed_launch() -> bool:
-    """True inside a worker that a launcher (``@distributed``, torchrun) started."""
-    return os.environ.get("WORLD_SIZE") is not None and os.environ.get("RANK") is not None
+def is_distributed_worker() -> bool:
+    """True inside a process started by a distributed launcher.
+
+    ``torchrun`` and ``@distributed`` both set ``LOCAL_RANK`` per process.
+    ``WORLD_SIZE`` is not a usable signal: AI Runtime sets it on every node of
+    a multi-node task *before* any launcher runs, so a node-level script would
+    mistake itself for a worker and train one process on an 8-GPU node.
+    """
+    return "LOCAL_RANK" in os.environ
 
 
 def world_size() -> int:
     return int(os.environ.get("WORLD_SIZE", "1"))
+
+
+def num_nodes() -> int:
+    """Nodes in this AI Runtime task; AI Runtime sets ``NUM_NODES`` on multi-node runs."""
+    return int(os.environ.get("NUM_NODES", "1"))
+
+
+def gpus_per_node() -> int:
+    """GPUs this node should run one process each on.
+
+    Prefers ``LOCAL_WORLD_SIZE``, which AI Runtime sets from the accelerator
+    type on multi-node tasks, and falls back to counting devices.
+    """
+    local = os.environ.get("LOCAL_WORLD_SIZE")
+    if local:
+        return int(local)
+    return get_gpu_count()
 
 
 # ---------------------------------------------------------------------------
@@ -125,3 +148,34 @@ def resolve_attn_implementation(requested: str = "auto") -> Optional[str]:
         pass
 
     return "sdpa"
+
+
+def pin_single_gpu() -> str:
+    """Restrict this process to one GPU so HF Trainer cannot pick DataParallel.
+
+    Narrows ``CUDA_VISIBLE_DEVICES`` to its first entry rather than only
+    setting it when unset: a platform that pre-sets it to every GPU on the
+    node would otherwise leave all of them visible, and a single process that
+    sees several GPUs silently falls back to DataParallel.
+
+    Must run before CUDA is initialised; afterwards the device count is cached
+    and the change has no effect, which is warned about rather than ignored.
+
+    Returns:
+        The device id now visible.
+    """
+    import sys
+
+    current = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    devices = [d.strip() for d in current.split(",") if d.strip()]
+    chosen = devices[0] if devices else "0"
+    os.environ["CUDA_VISIBLE_DEVICES"] = chosen
+
+    torch = sys.modules.get("torch")
+    if torch is not None and torch.cuda.is_initialized() and torch.cuda.device_count() > 1:
+        print(
+            "Warning: CUDA was initialised before pinning to one GPU, so "
+            f"{torch.cuda.device_count()} GPUs remain visible and HF Trainer will "
+            "use DataParallel. Restart the Python process before training."
+        )
+    return chosen
