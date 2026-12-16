@@ -13,6 +13,7 @@ import os
 import time
 from typing import Any, Dict, List, Optional
 
+import numpy as np
 import torch
 from torch.utils.data import DataLoader
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -65,9 +66,10 @@ class EvaluationEngine:
             return model, tokenizer
 
         if model_path is not None:
-            if is_adapter_dir(model_path):
+            if is_adapter_dir(model_path) or self.config.model.task_type == "text_classification":
                 # A Trainer checkpoint from a PEFT run is an adapter directory,
-                # which AutoModelForCausalLM cannot load on its own.
+                # which AutoModelForCausalLM cannot load on its own; and a
+                # classifier needs its sequence-classification head.
                 model = load_model_from_dir(
                     model_path, task_type=self.config.model.task_type,
                 )
@@ -148,6 +150,98 @@ class EvaluationEngine:
         }
         self._save_results(result, "perplexity.json")
         return result
+
+    # ------------------------------------------------------------------
+    # Classification
+    # ------------------------------------------------------------------
+    def evaluate_classification(
+        self,
+        model_path: Optional[str] = None,
+        run_id: Optional[str] = None,
+        model_uri: Optional[str] = None,
+        max_samples: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Accuracy and macro precision/recall/F1 on the held-out data.
+
+        The held-out data and the label mapping are recreated exactly as
+        training made them, so these numbers match what the Trainer reported.
+        """
+        from ..tasks.text_classification.formatting import encode_labels
+        from ..tasks.text_classification.metrics import classification_metrics
+
+        model, tokenizer = self._load_model_and_tokenizer(model_path, run_id, model_uri)
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if not hasattr(model, "device") or str(model.device) == "cpu":
+            model = model.to(device)
+        model.eval()
+
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
+        # A sequence classifier finds each row's last token through the pad id.
+        if getattr(model.config, "pad_token_id", None) is None:
+            model.config.pad_token_id = tokenizer.pad_token_id
+
+        ds, label_names = self._classification_eval_dataset()
+        ds = encode_labels(ds, label_names, self.config.model.num_labels, "val")
+        if max_samples is not None and len(ds) > max_samples:
+            ds = ds.shuffle(seed=self.config.training.seed).select(range(max_samples))
+
+        texts, labels = ds["text"], np.asarray(ds["label"])
+        batch_size = self.config.data.batch_size
+        logits = []
+        for start in range(0, len(texts), batch_size):
+            inputs = tokenizer(
+                texts[start:start + batch_size],
+                return_tensors="pt",
+                padding=True,
+                truncation=True,
+                max_length=self.config.data.max_seq_length,
+            ).to(device)
+            with torch.no_grad():
+                logits.append(model(**inputs).logits.float().cpu().numpy())
+        logits = np.concatenate(logits)
+
+        present = sorted(set(labels.tolist()))
+        if len(present) < 2:
+            print(
+                f"Warning: the evaluation data holds only label {present}, so these "
+                "metrics say nothing about the other classes. Check the validation split."
+            )
+
+        result: Dict[str, Any] = classification_metrics(logits, labels)
+        result.update({
+            "num_samples": int(len(labels)),
+            "label_counts": {int(c): int((labels == c).sum()) for c in present},
+            "label_names": list(label_names) if label_names else None,
+        })
+        self._save_results(result, "classification.json")
+        return result
+
+    def _classification_eval_dataset(self):
+        """The held-out split and label names, recreated as training made them.
+
+        See ``TextClassificationTask.prepare_datasets``: the label mapping is
+        decided from the training split after the validation split is held out.
+        """
+        from ..tasks.text_classification.formatting import (
+            load_classification_dataset,
+            resolve_label_names,
+        )
+        from ..utils.data_sources import has_validation_source
+
+        data = self.config.data
+        train = load_classification_dataset(data, split="train")
+        if has_validation_source(data):
+            val = load_classification_dataset(data, split="val")
+        elif data.val_split_ratio > 0:
+            split = train.train_test_split(
+                test_size=data.val_split_ratio, seed=self.config.training.seed,
+            )
+            train, val = split["train"], split["test"]
+        else:
+            print("Warning: no held-out data configured; evaluating on training data.")
+            val = train
+        return val, resolve_label_names(train, self.config.model.label_names)
 
     # ------------------------------------------------------------------
     # Generation quality

@@ -19,7 +19,9 @@ model:
 data:
   hub_dataset: stanfordnlp/imdb
   hub_train_split: train
-  hub_val_split: test[:2000]
+  # No hub_val_split: validation is a shuffled val_split_ratio holdout of
+  # train.  IMDB's splits are sorted by label, so a slice such as test[:2000]
+  # would hold only negative reviews.
   max_seq_length: 512
   batch_size: 8
   num_workers: 4

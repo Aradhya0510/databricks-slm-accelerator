@@ -1,4 +1,5 @@
-"""Evaluate a trained model: perplexity, generation quality and latency.
+"""Evaluate a trained model: perplexity, generation quality and latency for a
+language model; accuracy and macro precision/recall/F1 for a classifier.
 
 Usage:
     python jobs/evaluate.py                       # the last run, from the manifest
@@ -36,7 +37,7 @@ def main() -> int:
     parser.add_argument("--run_id", type=str, default=None,
                         help="Training run to evaluate (default: the run manifest's)")
     parser.add_argument("--eval_type", type=str, default="all",
-                        choices=["perplexity", "generation", "benchmark", "all"])
+                        choices=["perplexity", "generation", "benchmark", "classification", "all"])
     parser.add_argument("--expected_run_name", type=str, default=None,
                         help="Refuse a run manifest written by any other training run")
     args = parser.parse_args()
