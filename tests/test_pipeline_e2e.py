@@ -181,6 +181,19 @@ def test_text_classification_serves_label_names(tmp_path, tiny_model_dir, tracki
     trained = pipeline.train(config)
     assert "eval_accuracy" in trained["metrics"]
 
+    # The bundle's evaluate stage runs eval_type="all", which used to send a
+    # classifier through perplexity and crash.
+    evaluated = pipeline.evaluate(config, trained["run_id"], eval_type="all")
+    assert "eval_perplexity" not in evaluated["metrics"]
+    assert evaluated["results"]["classification"]["num_samples"] == 4  # 25% of 16 rows
+    assert 0.0 <= evaluated["metrics"]["eval_f1_macro"] <= 1.0
+    # The same held-out rows the Trainer scored, so the same accuracy.
+    assert evaluated["metrics"]["eval_accuracy"] == pytest.approx(trained["metrics"]["eval_accuracy"])
+    run = mlflow.MlflowClient().get_run(trained["run_id"])
+    assert "eval_f1_macro" in run.data.metrics
+    with pytest.raises(ValueError, match="needs a language model"):
+        pipeline.evaluate(config, trained["run_id"], eval_type="perplexity")
+
     served = _register_and_load(config, trained["run_id"])
     reply = served.predict([{"text": "this was a great movie"}])[0]
     assert reply["status"] == "success"

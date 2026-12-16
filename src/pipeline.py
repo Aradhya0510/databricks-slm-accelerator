@@ -116,16 +116,36 @@ def evaluate(
     results: Dict[str, Any] = {}
     metrics: Dict[str, float] = {}
 
-    if eval_type in ("perplexity", "all"):
+    # Perplexity, generation and the throughput benchmark all need a language
+    # model; a classifier gets its own metrics instead.
+    is_classifier = config.model.task_type == "text_classification"
+    lm_only = ("perplexity", "generation", "benchmark")
+    if is_classifier and eval_type in lm_only:
+        raise ValueError(
+            f"eval_type={eval_type!r} needs a language model; a text_classification "
+            f"model supports 'classification' or 'all'."
+        )
+    if not is_classifier and eval_type == "classification":
+        raise ValueError(
+            f"eval_type='classification' needs a text_classification model, "
+            f"not {config.model.task_type!r}."
+        )
+
+    if is_classifier and eval_type in ("classification", "all"):
+        results["classification"] = engine.evaluate_classification(run_id=run_id)
+        for name in ("accuracy", "precision_macro", "recall_macro", "f1_macro"):
+            metrics[f"eval_{name}"] = results["classification"][name]
+
+    if not is_classifier and eval_type in ("perplexity", "all"):
         results["perplexity"] = engine.evaluate_perplexity(run_id=run_id)
         metrics["eval_perplexity"] = results["perplexity"]["perplexity"]
 
-    if eval_type in ("generation", "all"):
+    if not is_classifier and eval_type in ("generation", "all"):
         results["generation"] = engine.evaluate_generation(run_id=run_id)
         for name, value in (results["generation"].get("rouge") or {}).items():
             metrics[f"eval_{name}"] = value
 
-    if eval_type in ("benchmark", "all"):
+    if not is_classifier and eval_type in ("benchmark", "all"):
         results["benchmark"] = engine.benchmark(run_id=run_id)
         bench = results["benchmark"]
         metrics["eval_tokens_per_second"] = bench["tokens_per_second"]

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from typing import Dict, Optional, Tuple
 
-import numpy as np
 from datasets import Dataset
 from peft import TaskType
 from transformers import (
@@ -32,6 +31,7 @@ from .formatting import (
     resolve_label_names,
     tokenize_classification_dataset,
 )
+from .metrics import classification_metrics
 
 
 @TaskRegistry.register("text_classification")
@@ -194,30 +194,4 @@ class TextClassificationTask(BaseTask):
     # ------------------------------------------------------------------
     def compute_metrics(self, eval_preds) -> Dict[str, float]:
         logits, labels = eval_preds
-        preds = np.argmax(logits, axis=-1)
-        total = len(labels)
-        correct = (preds == labels).sum()
-        accuracy = correct / max(total, 1)
-
-        num_classes = logits.shape[-1]
-        metrics = {"accuracy": float(accuracy)}
-
-        precisions, recalls, f1s = [], [], []
-        for c in range(num_classes):
-            tp = ((preds == c) & (labels == c)).sum()
-            fp = ((preds == c) & (labels != c)).sum()
-            fn = ((preds != c) & (labels == c)).sum()
-
-            precision = tp / max(tp + fp, 1)
-            recall = tp / max(tp + fn, 1)
-            f1 = 2 * precision * recall / max(precision + recall, 1e-8)
-
-            precisions.append(precision)
-            recalls.append(recall)
-            f1s.append(f1)
-
-        metrics["precision_macro"] = float(np.mean(precisions))
-        metrics["recall_macro"] = float(np.mean(recalls))
-        metrics["f1_macro"] = float(np.mean(f1s))
-
-        return metrics
+        return classification_metrics(logits, labels)

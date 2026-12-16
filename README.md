@@ -12,7 +12,6 @@ model:
   num_labels: 2
 data:
   hub_dataset: stanfordnlp/imdb          # or train_data_path / train_table
-  hub_val_split: test[:2000]
 hub:
   token_secret: hf/token                 # only for gated or private repos
 ```
@@ -356,7 +355,7 @@ An AI Runtime task runs for at most two days. For longer fine-tunes, set `traini
 │   ├── engine/                    # TrainingEngine, torchrun relaunch, Volume checkpoints
 │   ├── model/                     # loader (quantization), peft_utils (LoRA), adapters (families)
 │   ├── tasks/                     # instruction_tuning, dpo, text_classification
-│   ├── evaluation/engine.py       # Perplexity and generation quality (ROUGE)
+│   ├── evaluation/engine.py       # Perplexity and generation quality (ROUGE); accuracy/F1 for classifiers
 │   ├── serving/                   # Artifacts, PyFunc wrappers, UC registration, deployment
 │   ├── monitoring/                # Endpoint health from system tables
 │   ├── utils/
