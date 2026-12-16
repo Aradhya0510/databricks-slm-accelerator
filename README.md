@@ -27,6 +27,8 @@ hub:
 - [Models](#models)
 - [Extending](#extending)
 - [Running on AI Runtime](#running-on-ai-runtime)
+- [Deploying the app](#deploying-the-app)
+- [Troubleshooting](#troubleshooting)
 - [Project structure](#project-structure)
 - [Testing](#testing)
 
@@ -49,7 +51,16 @@ Each task supports LoRA or QLoRA (4-bit or 8-bit via bitsandbytes) or full fine-
 
 ## Quick start
 
-**Prerequisites:** a workspace with [AI Runtime](https://docs.databricks.com/machine-learning/ai-runtime/) and serverless compute, Unity Catalog (a Volume, plus a catalog and schema you can register models in), Model Serving with GPU workloads, and Databricks CLI 1.6.0 or newer (for `ai_runtime_task` in bundles).
+**Prerequisites:** a workspace with [AI Runtime](https://docs.databricks.com/machine-learning/ai-runtime/) and serverless compute, Model Serving with GPU workloads, Unity Catalog, and Databricks CLI 1.6.0 or newer (for `ai_runtime_task` in bundles).
+
+**Unity Catalog.** The pipeline needs a schema to register the model in and a Volume for checkpoints and the run manifest. The bundle defaults to the `main` catalog or you can create your own:
+
+```sql
+CREATE SCHEMA IF NOT EXISTS my_catalog.slm;
+CREATE VOLUME IF NOT EXISTS my_catalog.slm.artifacts;
+```
+
+The identity that runs the pipeline needs `USE CATALOG` on the catalog, `USE SCHEMA` and `CREATE MODEL` on the schema, `READ VOLUME` and `WRITE VOLUME` on the Volume, and permission to create serving endpoints. Owning the schema covers the Unity Catalog part.
 
 **1. Pick a config.** Start from one in `configs/`:
 
@@ -63,30 +74,83 @@ Each task supports LoRA or QLoRA (4-bit or 8-bit via bitsandbytes) or full fine-
 
 Replace the `<catalog>/<schema>/<volume>` placeholders, and set `output.results_dir` to a Volume path, since every stage reads the run manifest from there.
 
+No data yet? The SFT configs can train straight from the Hub. Replace `train_data_path` and `val_data_path` (a config takes exactly one training source) with:
+
+```yaml
+data:
+  hub_dataset: tatsu-lab/alpaca
+  hub_train_split: train[:2000]   # a small slice for a first run; validation is held out from it
+```
+
 **2. Choose it in one place.** `jobs/air/pipeline.env` names the config that every stage of the pipeline runs. It ships pointing at `sft_phi3_config.yaml`; change the default to your config:
 
 ```bash
 SLM_CONFIG_PATH="${SLM_CONFIG_PATH:-configs/sft_phi3_config.yaml}"
 ```
 
-**3. Run it**, using whichever of these fits:
+A bundle run takes some settings from `databricks.yml` rather than from the config:
+
+| Setting | Set by | Default |
+|---|---|---|
+| Which config runs | `jobs/air/pipeline.env` | `configs/sft_phi3_config.yaml` |
+| Data, model, training, Volume paths | the config | — |
+| UC model name | `databricks.yml` `catalog`, `schema`, `model_name` (overrides the config's `serving.registered_model_name`) | `main.slm_dev.phi3_sft` |
+| Endpoint name | `databricks.yml` `endpoint_name` (overrides the config's `serving.endpoint_name`) | `phi3-sft-endpoint-dev` |
+| MLflow experiment | `databricks.yml` `experiment_name` (the config's `mlflow.experiment_name` is not used on AI Runtime) | `slm-accelerator-dev` |
+| Training GPU | `databricks.yml` `accelerator_type`, `accelerator_count` | `GPU_1xA10`, 1 |
+
+**3. Check it before spending GPU time.** A dry run validates the workload against the workspace and submits nothing:
 
 ```bash
-# The whole pipeline as a job: train → evaluate → package → register & deploy
-databricks bundle deploy --target dev
-databricks bundle run slm_finetuning_pipeline --target dev
+databricks air run -f air/train.yaml --dry-run \
+    --override env_variables.SLM_CONFIG_PATH=configs/sft_phi3_config.yaml
+databricks bundle validate --target dev
+```
 
-# Bigger GPUs, your own catalog and schema
+**4. Run it**, using whichever of these fits:
+
+```bash
+# The whole pipeline as a job: train → evaluate → package → register & deploy.
+# Pass the same --var flags to deploy and run.
+databricks bundle deploy --target dev \
+    --var catalog=my_catalog --var schema=slm \
+    --var model_name=phi3_sft --var endpoint_name=phi3-sft-endpoint-dev
+databricks bundle run slm_finetuning_pipeline --target dev \
+    --var catalog=my_catalog --var schema=slm \
+    --var model_name=phi3_sft --var endpoint_name=phi3-sft-endpoint-dev
+
+# Bigger GPUs
 databricks bundle deploy --target dev \
     --var accelerator_type=GPU_8xH100 --var accelerator_count=8 \
-    --var catalog=my_catalog --var schema=my_schema
+    --var catalog=my_catalog --var schema=slm
 
 # Just training, from your laptop, with any config
 databricks air run -f air/train.yaml --watch \
     --override env_variables.SLM_CONFIG_PATH=configs/dpo_phi3_config.yaml
 ```
 
-To work interactively, open `notebooks/01`–`05`, attach them to AI Runtime with the **AI v6** environment, and run them in order. The Streamlit app in `lakehouse_app/` covers the same lifecycle from a browser: it runs the deployed pipeline or launches a one-off training job, then registers, deploys, tests and monitors.
+`bundle deploy` creates two jobs: the fine-tuning pipeline and a monitoring job, which starts paused.
+
+To work interactively, open `notebooks/01`–`05`, attach them to AI Runtime with the **AI v6** environment, and run them in order. The Streamlit app in `lakehouse_app/` covers the same lifecycle from a browser; see [Deploying the app](#deploying-the-app).
+
+### Query the endpoint
+
+```bash
+databricks serving-endpoints query phi3-sft-endpoint-dev \
+    --json '{"dataframe_records": [{"prompt": "Give three tips for staying healthy."}]}'
+```
+
+```json
+{"predictions": [{"response": "1. Eat a balanced diet: ...", "status": "success"}]}
+```
+
+The registered model gets the `champion` alias, and its version links back to the training run in the MLflow experiment.
+
+The endpoint is billed while it's up, even though it scales to zero when idle. Delete it when you're done:
+
+```bash
+databricks serving-endpoints delete phi3-sft-endpoint-dev
+```
 
 ## Architecture
 
@@ -346,6 +410,33 @@ Jobs and notebooks start from the **AI v6** environment (`databricks_ai_v6`), wh
 | `GPU_8xB300` | 8 × B300, 288 GB each | One DDP process per GPU. Public Preview. |
 
 An AI Runtime task runs for at most two days. For longer fine-tunes, set `training.volume_checkpoint_dir` and `training.resume_from_checkpoint: latest`. Checkpoints are copied atomically into the Volume, and a retried task resumes from the newest complete one.
+
+## Deploying the app
+
+The Streamlit app in `lakehouse_app/` is not part of the bundle. Deploy it as a Databricks App:
+
+```bash
+databricks apps create slm-accelerator-app
+
+databricks sync ./lakehouse_app /Workspace/Users/<you>/apps/slm-accelerator-app
+
+databricks apps deploy slm-accelerator-app \
+    --source-code-path /Workspace/Users/<you>/apps/slm-accelerator-app
+
+databricks apps get slm-accelerator-app -o json | jq -r .url
+```
+
+The app calls Databricks as its own service principal, not as the signed-in user. Grant that principal access to what the app manages: the pipeline job, the catalog, schema and Volume, the registered models and the serving endpoints. Find it with `databricks apps get slm-accelerator-app -o json | jq -r .service_principal_client_id`.
+
+The app's compute is billed while it runs. Stop it with `databricks apps stop slm-accelerator-app`.
+
+## Troubleshooting
+
+| Symptom | What to do |
+|---|---|
+| A GPU stage fails with only "An error occurred during execution of task AI Runtime Task" | The real error is in the AI Runtime logs. Find the run with `databricks air list --all-status`, then run `databricks air logs <run-id>`. |
+| `register_and_deploy` fails on a catalog or schema that doesn't exist | The model name comes from the bundle variables, not the config. Pass `--var catalog=... --var schema=...` to `bundle deploy` and `bundle run`. |
+| Logs warn "You are sending unauthenticated requests to the HF Hub" | Serverless egress IPs are shared, so anonymous downloads can be throttled. Set `hub.token_secret` even for ungated models. |
 
 ## Project structure
 
