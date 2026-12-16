@@ -1,4 +1,4 @@
-command: ["streamlit", "run", "app.py"]
+command: ["streamlit", "run", "Home.py"]
 
 env:
   - name: STREAMLIT_SERVER_HEADLESS

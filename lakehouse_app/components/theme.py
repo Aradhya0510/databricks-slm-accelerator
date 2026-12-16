@@ -30,7 +30,9 @@ GLOBAL_CSS = f"""
 @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Syne:wght@400;500;600;700&family=Figtree:wght@300;400;500;600&display=swap');
 
 /* ── Base typography ───────────────────────────────── */
-html, body, [class*="st-"] {{
+/* Material icons (e.g. the sidebar's expand arrow) are font ligatures: with
+   any other font they render as their name, "keyboard_double_arrow_right". */
+html, body, [class*="st-"]:not([data-testid="stIconMaterial"]) {{
     font-family: 'Figtree', -apple-system, BlinkMacSystemFont, sans-serif;
     font-size: 14px;
     line-height: 1.6;
