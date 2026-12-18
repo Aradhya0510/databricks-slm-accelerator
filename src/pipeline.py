@@ -86,9 +86,11 @@ def train(config_path: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
     The engine also writes the run manifest the later stages read.
     """
     from .engine import TrainingEngine
+    from .utils.environment import is_rank_zero
 
     result = TrainingEngine(load_pipeline_config(config_path)).train()
-    if not result.run_id:
+    # Only rank 0 opens the MLflow run; the other ranks have no id to return.
+    if not result.run_id and is_rank_zero():
         raise RuntimeError("Training finished without an MLflow run id.")
     return {"run_id": result.run_id, "metrics": result.metrics}
 

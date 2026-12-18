@@ -408,6 +408,19 @@ Jobs and notebooks start from the **AI v6** environment (`databricks_ai_v6`), wh
 | `GPU_8xH100` | 8 × H100, 80 GB each | One DDP process per GPU. |
 | `GPU_8xB300` | 8 × B300, 288 GB each | One DDP process per GPU. Public Preview. |
 
+**Scaling up.** Request more GPUs when you launch; the training config doesn't change. The count is the total across nodes, so asking for more than one node's GPUs runs multi-node, with one process per GPU:
+
+```bash
+# databricks air run: 2 nodes × 1 A10
+databricks air run -f air/train.yaml \
+    --override compute.accelerator_type=GPU_1xA10 --override compute.num_accelerators=2
+
+# Bundle
+databricks bundle deploy --target dev --var accelerator_type=GPU_1xA10 --var accelerator_count=2
+```
+
+Add `--dry-run` to check that the accelerator type supports multi-node in your workspace. `data.batch_size` is per GPU, so the global batch grows with the GPU count; adjust `training.learning_rate` or `data.batch_size` to keep results comparable. Across A10 nodes the gain depends on the model; heavier steps scale better. `databricks air logs <run-id> --node N` shows one node's logs.
+
 An AI Runtime task runs for at most two days. For longer fine-tunes, set `training.volume_checkpoint_dir` and `training.resume_from_checkpoint: latest`. Checkpoints are copied atomically into the Volume, and a retried task resumes from the newest complete one.
 
 ## Deploying the app

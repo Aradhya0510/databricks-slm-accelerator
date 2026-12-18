@@ -149,5 +149,13 @@ def test_forcing_one_gpu_on_a_multi_gpu_node_pins_it(engine, monkeypatch):
 def test_train_stage_refuses_a_run_without_an_id(minimal_config, monkeypatch):
     """Every later task finds the model through this id."""
     monkeypatch.setattr(TrainingEngine, "train", lambda self: TrainingResult(run_id=None))
+    monkeypatch.setenv("RANK", "0")
     with pytest.raises(RuntimeError, match="run id"):
         pipeline.train(minimal_config)
+
+
+def test_train_stage_lets_other_ranks_finish_without_a_run_id(minimal_config, monkeypatch):
+    """Only rank 0 opens the MLflow run; rank 1 used to fail every multi-GPU job."""
+    monkeypatch.setattr(TrainingEngine, "train", lambda self: TrainingResult(run_id=None))
+    monkeypatch.setenv("RANK", "1")
+    assert pipeline.train(minimal_config)["run_id"] is None
