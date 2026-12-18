@@ -14,6 +14,20 @@ from transformers import PreTrainedModel, PreTrainedTokenizer, Trainer
 from ..config.schema import PipelineConfig
 
 
+def checkpoint_schedule(training, has_eval: bool) -> Dict[str, Any]:
+    """The Trainer's save / eval schedule: every epoch, or every N steps.
+
+    Saving and evaluating share one schedule because ``load_best_model_at_end``
+    requires it.  Without a validation split there is nothing to evaluate.
+    """
+    n = getattr(training, "checkpoint_every_n_steps", None)
+    if n:
+        schedule: Dict[str, Any] = {"save_strategy": "steps", "save_steps": n}
+        schedule.update({"eval_strategy": "steps", "eval_steps": n} if has_eval else {"eval_strategy": "no"})
+        return schedule
+    return {"save_strategy": "epoch", "eval_strategy": "epoch" if has_eval else "no"}
+
+
 class BaseTask(ABC):
     """Every SLM task must implement these methods.
 

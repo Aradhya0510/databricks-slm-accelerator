@@ -94,3 +94,58 @@ def test_round_trips_through_dict(tmp_path):
     cfg = load_config(_write(tmp_path))
     again = PipelineConfig(**cfg.to_dict())
     assert again.model.model_name == cfg.model.model_name
+
+
+# ---------------------------------------------------------------------------
+# checkpoint_every_n_steps
+# ---------------------------------------------------------------------------
+
+def test_checkpoint_interval_defaults_to_once_per_epoch():
+    from src.tasks.base import checkpoint_schedule
+
+    assert TrainingConfig().checkpoint_every_n_steps is None
+    assert checkpoint_schedule(TrainingConfig(), has_eval=True) == {"save_strategy": "epoch", "eval_strategy": "epoch"}
+
+
+def test_checkpoint_interval_saves_and_evaluates_every_n_steps():
+    from src.tasks.base import checkpoint_schedule
+
+    sched = checkpoint_schedule(TrainingConfig(checkpoint_every_n_steps=200), has_eval=True)
+    assert sched == {"save_strategy": "steps", "save_steps": 200, "eval_strategy": "steps", "eval_steps": 200}
+
+
+def test_without_a_validation_split_only_saving_is_scheduled():
+    from src.tasks.base import checkpoint_schedule
+
+    assert checkpoint_schedule(TrainingConfig(), has_eval=False) == {"save_strategy": "epoch", "eval_strategy": "no"}
+    sched = checkpoint_schedule(TrainingConfig(checkpoint_every_n_steps=200), has_eval=False)
+    assert sched == {"save_strategy": "steps", "save_steps": 200, "eval_strategy": "no"}
+
+
+@pytest.mark.parametrize("bad", [0, -5])
+def test_checkpoint_interval_must_be_positive(bad):
+    with pytest.raises(ValidationError, match="checkpoint_every_n_steps"):
+        TrainingConfig(checkpoint_every_n_steps=bad)
+
+
+def test_checkpoint_schedule_is_valid_for_the_trainer(tmp_path):
+    # load_best_model_at_end rejects a save schedule that doesn't line up with eval.
+    pytest.importorskip("transformers")
+    from transformers import TrainingArguments
+
+    from src.tasks.base import checkpoint_schedule
+
+    args = TrainingArguments(
+        output_dir=str(tmp_path), load_best_model_at_end=True, report_to=[],
+        **checkpoint_schedule(TrainingConfig(checkpoint_every_n_steps=50), has_eval=True),
+    )
+    assert args.save_steps == 50 and args.eval_steps == 50
+
+
+def test_bundle_train_task_retries():
+    from pathlib import Path
+
+    bundle = yaml.safe_load((Path(__file__).resolve().parent.parent / "databricks.yml").read_text())
+    tasks = bundle["resources"]["jobs"]["slm_finetuning_pipeline"]["tasks"]
+    train = next(t for t in tasks if t["task_key"] == "train")
+    assert train.get("max_retries", 0) >= 1
