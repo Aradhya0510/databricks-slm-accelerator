@@ -421,7 +421,7 @@ databricks bundle deploy --target dev --var accelerator_type=GPU_1xA10 --var acc
 
 Add `--dry-run` to check that the accelerator type supports multi-node in your workspace. `data.batch_size` is per GPU, so the global batch grows with the GPU count; adjust `training.learning_rate` or `data.batch_size` to keep results comparable. Across A10 nodes the gain depends on the model; heavier steps scale better. `databricks air logs <run-id> --node N` shows one node's logs.
 
-An AI Runtime task runs for at most two days. For longer fine-tunes, set `training.volume_checkpoint_dir` and `training.resume_from_checkpoint: latest`. Checkpoints are copied atomically into the Volume, and a retried task resumes from the newest complete one.
+An AI Runtime task runs for at most two days. For longer fine-tunes, set `training.volume_checkpoint_dir` and `training.resume_from_checkpoint: latest`. Checkpoints are copied atomically into the Volume, and a retried task resumes from the newest complete one. Set `training.checkpoint_every_n_steps` to save every N steps instead of every epoch (evaluation follows the same schedule). A multi-node run can't replace a failed node, so a lost node fails the task; the bundle's train task and `air/train.yaml` retry it, and the retry resumes from the Volume. Each attempt logs to its own MLflow run, so a retried job leaves a FAILED run in the experiment next to the one that finished.
 
 ## Deploying the app
 

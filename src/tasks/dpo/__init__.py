@@ -18,7 +18,7 @@ from ...model.peft_utils import apply_peft
 from ...registry import TaskRegistry
 from ...utils.data_sources import has_validation_source
 from ...utils.environment import resolve_precision
-from ..base import BaseTask
+from ..base import BaseTask, checkpoint_schedule
 from .formatting import load_preference_dataset
 
 
@@ -94,8 +94,7 @@ class DPOTask(BaseTask):
             beta=config.training.dpo_beta,
             loss_type=config.training.dpo_loss_type,
             max_length=config.data.max_seq_length,
-            eval_strategy="epoch" if val_dataset else "no",
-            save_strategy="epoch",
+            **checkpoint_schedule(config.training, has_eval=val_dataset is not None),
             logging_steps=config.training.log_every_n_steps,
             load_best_model_at_end=val_dataset is not None,
             report_to="mlflow",
